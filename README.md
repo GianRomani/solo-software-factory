@@ -22,7 +22,7 @@ graph LR
 | **Golden-Path Project Starter** | Scaffolds new repos or safely retrofits existing ones (Python, TS/Web, Universal) with SHA-pinned CI, pre-commit, Dependabot cooldown, concise `AGENTS.md`, `Makefile`, optional AgentShield, and holdout E2E tests. | [`bin/setup-project.sh`](bin/setup-project.sh) & [`templates/project-starter/`](templates/project-starter/README.md) |
 | **PR Risk Classifier & Critic** | Classifies diffs into `LOW` / `MEDIUM` / `HIGH` risk, triggers a 4-point mini threat check on high-risk PRs, and runs an adversarial read-only review via an alternate model CLI or API. | [`bin/critic-review.py`](bin/critic-review.py) |
 | **Bounded Fleet Worktree Loop** | Runs recurring maintenance chores (`doc-sync`, `dep-bump-fix`, `dead-code-cleanup`, `regression-test`, `arch-drift-audit`) in an isolated worktree with hard iteration, time, diff-size, and protected-path circuit breakers. Draft PRs only. | [`bin/worktree-loop.py`](bin/worktree-loop.py) & [`templates/fleet-chores/`](templates/fleet-chores/README.md) |
-| **24 Portable Agent Skills** | Harness-agnostic `SKILL.md` workflows (`to-spec`, `to-tickets`, `tdd`, `cross-model-critic`, `catch-up`, `quiz-me-before-merge`, `pr-review-deep`, `retro`, and more) synced into Claude, Gemini, or generic agent directories. | [`skills/`](skills/README.md) |
+| **8 Factory Agent Skills** | Lean, harness-agnostic `SKILL.md` workflows directly used in the factory loop (`to-spec`, `to-tickets`, `tdd`, `cross-model-critic`, `quiz-me-before-merge`, `catch-up`, `retro`, `writing-for-agents`). | [`skills/`](skills/README.md) |
 
 ## 60-Second Quickstart
 
@@ -86,15 +86,19 @@ solo-software-factory/
 ├── templates/
 │   ├── project-starter/             # Python, TS/Web, Universal CI, holdouts, AGENTS.md
 │   └── fleet-chores/                # 5 bounded maintenance chore prompts
-├── skills/                          # 24 portable SKILL.md workflows (+ shared/ helpers)
-├── tests/                           # Unit, circuit-breaker, scaffold & leak-check tests
+├── skills/                          # 8 factory SKILL.md workflows
+├── tests/                           # Unit, circuit-breaker, scaffold & integrity tests
 └── docs/
-    └── LIMITATIONS_AND_ROADMAP.md   # Honest limitations, GitHub Free notes & future ideas
+    ├── ARCHITECTURE.md              # Component map, trust boundaries & invariants
+    ├── adr/                         # Committed Architecture Decision Records (0001–0003)
+    └── LIMITATIONS_AND_ROADMAP.md   # Honest limitations & future ideas
 ```
 
-## Limitations & Roadmap
+## Architecture, ADRs & Roadmap
 
-See [`docs/LIMITATIONS_AND_ROADMAP.md`](docs/LIMITATIONS_AND_ROADMAP.md) for current blind spots (path-only PR risk classification, same-repo vs. companion holdout trade-offs, GitHub Free notes) and planned improvements.
+- Architecture map: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- Decisions: [`docs/adr/README.md`](docs/adr/README.md)
+- Limitations & roadmap: [`docs/LIMITATIONS_AND_ROADMAP.md`](docs/LIMITATIONS_AND_ROADMAP.md)
 
 ## License
 

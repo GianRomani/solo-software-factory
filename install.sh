@@ -2,9 +2,15 @@
 set -euo pipefail
 
 # 1-command installer for solo-software-factory.
-# Symlinks bin/* into ~/.local/bin (configurable) and skills/* into your coding agent's skills dir.
+# Symlinks executable bin/* into ~/.local/bin (configurable) and skills/* into your agent's skills dir.
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+REPO_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 SKILLS_DIRS=()
 DRY_RUN=0
@@ -25,14 +31,43 @@ Options:
 EOF
 }
 
+require_arg() {
+  if [ "$2" -lt 2 ] || [ -z "${3:-}" ] || [[ "${3:-}" == -* ]]; then
+    echo "Error: $1 requires a non-empty value." >&2
+    usage >&2
+    exit 1
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --bin-dir)    BIN_DIR="${2:-}"; shift 2 ;;
-    --skills-dir) SKILLS_DIRS+=("${2:-}"); shift 2 ;;
-    --dry-run)    DRY_RUN=1; shift ;;
-    --uninstall)  UNINSTALL=1; shift ;;
-    -h|--help)    usage; exit 0 ;;
-    *)            echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+    --bin-dir)
+      require_arg "$1" "$#" "${2:-}"
+      BIN_DIR="$2"
+      shift 2
+      ;;
+    --skills-dir)
+      require_arg "$1" "$#" "${2:-}"
+      SKILLS_DIRS+=("$2")
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --uninstall)
+      UNINSTALL=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
   esac
 done
 
@@ -66,16 +101,28 @@ fi
 echo "Installing CLI tools into: $BIN_DIR"
 [ "$DRY_RUN" -eq 0 ] && mkdir -p "$BIN_DIR"
 for tool in "$REPO_DIR"/bin/*; do
-  [ -f "$tool" ] || continue
+  [ -f "$tool" ] && [ -x "$tool" ] || continue
   name="$(basename "$tool")"
   dest="$BIN_DIR/$name"
-  if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$tool" ]; then
-    continue
-  elif [ -e "$dest" ] && [ ! -L "$dest" ]; then
+  if [ -L "$dest" ]; then
+    current="$(readlink "$dest")"
+    if [ "$current" = "$tool" ]; then
+      continue
+    fi
+    case "$current" in
+      "$REPO_DIR"/*)
+        echo "  [update] $name -> $tool"
+        [ "$DRY_RUN" -eq 0 ] && ln -sfn "$tool" "$dest"
+        ;;
+      *)
+        echo "  [skip]   $dest is a symlink to another location ($current)"
+        ;;
+    esac
+  elif [ -e "$dest" ]; then
     echo "  [skip]   $dest exists and is not a symlink"
   else
     echo "  [link]   $name -> $tool"
-    [ "$DRY_RUN" -eq 0 ] && ln -sfn "$tool" "$dest"
+    [ "$DRY_RUN" -eq 0 ] && ln -s "$tool" "$dest"
   fi
 done
 

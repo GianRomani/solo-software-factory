@@ -2,19 +2,19 @@
 name: tdd
 description: >-
   Drive feature implementation and bug fixes with strict red-green-refactor TDD at
-  public seams. Use during coding/builder loops after planning tests with design-tests
-  or agreeing on a spec.
+  public seams. Use during coding/builder loops after agreeing on a spec or
+  acceptance criteria.
 ---
 
 # TDD (Red-Green-Refactor)
 
-Implement behavior incrementally by proving each requirement fails before writing production code. Pairs with `design-tests` (which plans the test matrix upfront).
+Implement behavior incrementally by proving each requirement fails before writing production code.
 
 ## Rules
 
 1. **Test public seams, not private internals:** Assert observable behavior through public functions, CLI entrypoints, HTTP handlers, or state transitions. Avoid mocking internals unless crossing an external I/O boundary.
 2. **One behavior per cycle:** Write one minimal failing test at a time; never dump a batch of speculative tests upfront.
-3. **Never weaken assertions:** If a test fails unexpectedly, fix the implementation or escalate a spec conflict—never loosen assertions or skip tests to turn CI green.
+3. **Never weaken assertions:** If a test fails unexpectedly, fix the implementation or escalate a spec conflict — never loosen assertions or skip tests to turn CI green.
 4. **Concise test output:** Prefer compact flags (`pytest -q --tb=short --no-header`, `vitest run --reporter=dot`) to keep tool output lean.
 
 ## Loop

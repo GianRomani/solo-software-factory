@@ -1,20 +1,20 @@
 ---
 name: to-tickets
 description: >-
-  Break a spec, ADR, or agreed plan into ordered, context-window-sized vertical
-  tracer-bullet tickets in Linear or GitHub Issues with explicit dependencies and
-  executable acceptance checks.
+  Break a spec, ADR, or agreed plan into ordered, single-session vertical
+  tracer-bullet tickets in GitHub Issues (or any issue tracker) with explicit
+  dependencies and executable acceptance checks.
 ---
 
 # To-Tickets (Vertical Tracer-Bullet Slicing)
 
-Convert a frozen spec into small, independently verifiable tickets that a fresh agent session can execute end-to-end.
+Convert a frozen spec or ADR into small, independently verifiable issues that a fresh agent session can execute end-to-end.
 
 ## Slicing Principles
 
-1. **Vertical tracer bullets, not horizontal layers:** Each ticket cuts a thin complete path (e.g., data/schema -> core logic -> CLI/UI surface -> test) that can be verified on its own. Avoid "build all DB models" followed by "build all endpoints".
+1. **Vertical tracer bullets, not horizontal layers:** Each ticket cuts a thin complete path (e.g., schema -> core logic -> CLI/API surface -> test) verifiable on its own. Avoid "build all models" followed by "build all endpoints".
 2. **Single context-window sizing:** Every ticket should be completable and reviewable in one focused session (~1–5 files, clear seam). Split anything larger.
-3. **Explicit blocking edges:** State which ticket IDs block which (`Blocked by: #12`) so work can be parallelized safely across `git worktree`s.
+3. **Explicit blocking edges:** State which issue IDs block which (`Blocked by: #12`) so work can be parallelized safely across `git worktree`s.
 4. **Executable acceptance checks:** Every ticket ends with 1–3 concrete runnable commands (not prose like "works properly").
 
 ## Ticket Template
@@ -28,7 +28,7 @@ Convert a frozen spec into small, independently verifiable tickets that a fresh 
 - Out of scope: <explicit fence>
 
 ## Dependencies
-- Blocked by: <none | ticket IDs>
+- Blocked by: <none | issue IDs>
 
 ## Acceptance Checks
 - [ ] `<focused test command>`
@@ -36,5 +36,6 @@ Convert a frozen spec into small, independently verifiable tickets that a fresh 
 ```
 
 ## Tracker Rules
-- **Linear / GitHub Issues:** Check existing issues (including archived/closed) before creating duplicates. Assign to the repository owner by default, attach the target project/milestone, and link the source ADR/NLSpec path.
-- **Preview first:** Show the proposed slice list (title, dependency edges, and verification seam) and get quick confirmation before bulk-creating tickets.
+- Check existing issues (including closed) before creating duplicates.
+- Link committed `docs/adr/NNNN-<slug>.md` paths when applicable; never link local gitignored `.notes/` paths in GitHub Issues or PRs.
+- Preview the proposed slice list (title, dependency edges, and verification seam) and get confirmation before bulk-creating issues.
