@@ -383,8 +383,39 @@ def classify_pr_risk(changed_files: list[str], changed_lines: int) -> dict[str, 
     }
 
 
+def fallback_bin_dirs() -> tuple[str, ...]:
+    return (
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        os.path.expanduser("~/.local/bin"),
+    )
+
+
+def augmented_path(base_path: str | None = None) -> str:
+    """Append common user/Homebrew bin dirs without shadowing active PATH entries."""
+    if base_path is None:
+        raw = os.environ.get("PATH")
+        if raw is None:
+            raw = os.defpath
+    else:
+        raw = base_path
+    parts = [p for p in raw.split(os.pathsep) if p]
+    seen = {os.path.normpath(p) for p in parts}
+    for extra in fallback_bin_dirs():
+        norm = os.path.normpath(extra)
+        if norm not in seen and Path(extra).is_dir():
+            parts.append(extra)
+            seen.add(norm)
+    return os.pathsep.join(parts)
+
+
 def available_backends(avoid_vendor: str | None) -> list[str]:
-    found = [name for name in ("claude", "codex", "gemini") if shutil.which(name)]
+    search_path = augmented_path()
+    found = [
+        name
+        for name in ("claude", "codex", "gemini")
+        if shutil.which(name, path=search_path)
+    ]
     if avoid_vendor:
         preferred = [b for b in found if BACKEND_VENDORS.get(b) != avoid_vendor]
         fallback = [b for b in found if BACKEND_VENDORS.get(b) == avoid_vendor]
@@ -472,7 +503,9 @@ def sanitized_critic_env(backend: str) -> dict[str, str]:
     for vendor, keys in VENDOR_API_KEYS.items():
         if vendor != keep_vendor:
             blocked.update(keys)
-    return {k: v for k, v in os.environ.items() if k not in blocked}
+    env = {k: v for k, v in os.environ.items() if k not in blocked}
+    env["PATH"] = augmented_path(env.get("PATH"))
+    return env
 
 
 def invoke_cli(backend: str, model: str | None, full_prompt: str) -> str:

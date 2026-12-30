@@ -33,6 +33,32 @@ STACK_LABELS = {
 }
 
 
+def fallback_bin_dirs() -> tuple[str, ...]:
+    return (
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        os.path.expanduser("~/.local/bin"),
+    )
+
+
+def augmented_path(base_path: str | None = None) -> str:
+    """Append common user/Homebrew bin dirs without shadowing active PATH entries."""
+    if base_path is None:
+        raw = os.environ.get("PATH")
+        if raw is None:
+            raw = os.defpath
+    else:
+        raw = base_path
+    parts = [p for p in raw.split(os.pathsep) if p]
+    seen = {os.path.normpath(p) for p in parts}
+    for extra in fallback_bin_dirs():
+        norm = os.path.normpath(extra)
+        if norm not in seen and Path(extra).is_dir():
+            parts.append(extra)
+            seen.add(norm)
+    return os.pathsep.join(parts)
+
+
 def log(tag: str, msg: str, dry_run: bool) -> None:
     prefix = f"[dry-run:{tag}]" if dry_run else f"[{tag}]"
     print(f"{prefix} {msg}")
@@ -262,6 +288,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Overwrite all managed files including AGENTS.md, Makefile, docs/adr, .gitignore",
     )
     parser.add_argument(
+        "--no-docs",
+        action="store_true",
+        help="Skip creating committed docs/ARCHITECTURE.md and docs/adr/ (useful for content/vault repos)",
+    )
+    parser.add_argument(
         "--no-pre-commit-install",
         action="store_true",
         help="Skip running 'pre-commit install'",
@@ -360,15 +391,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print("Running in --dry-run mode (no files will be modified).")
 
-    # 1. Core directories (committed docs/adr + local gitignored .notes)
-    for rel in (
+    # 1. Core directories (committed docs/adr unless --no-docs + local gitignored .notes)
+    core_dirs = [
         ".",
         ".github/workflows",
-        "docs/adr",
         ".notes/decisions",
         ".notes/reviews",
         ".notes/knowledge",
-    ):
+    ]
+    if not args.no_docs:
+        core_dirs.insert(2, "docs/adr")
+    for rel in core_dirs:
         ensure_dir(target_dir / rel, args.dry_run)
 
     # 2. Managed CI / Pre-commit / Dependabot / PR template files
@@ -428,15 +461,34 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # 3. Repo contract, committed ADRs/Architecture, Makefile, and local .notes/
-    non_destructive_templates = [
-        ("AGENTS.md.tmpl", "AGENTS.md"),
+    non_destructive_templates: list[tuple[str, str]] = [
         (f"Makefile.{stack}.tmpl", "Makefile"),
-        ("docs-architecture.md.tmpl", "docs/ARCHITECTURE.md"),
-        ("docs-adr-readme.md.tmpl", "docs/adr/README.md"),
-        ("docs-adr-template.md.tmpl", "docs/adr/_template.md"),
         ("notes-readme.md", ".notes/README.md"),
         ("nlspec-10line.md.tmpl", ".notes/decisions/_nlspec-template.md"),
     ]
+    # Avoid creating a competing generic AGENTS.md on --retrofit when CLAUDE.md already exists.
+    if (
+        mode == "retrofit"
+        and not args.force
+        and (target_dir / "CLAUDE.md").exists()
+        and not (target_dir / "AGENTS.md").exists()
+    ):
+        print(
+            f"[skip] {target_dir / 'AGENTS.md'} "
+            "(CLAUDE.md already exists; pass --force to also create AGENTS.md)"
+        )
+    else:
+        non_destructive_templates.insert(0, ("AGENTS.md.tmpl", "AGENTS.md"))
+
+    if not args.no_docs:
+        non_destructive_templates.extend(
+            [
+                ("docs-architecture.md.tmpl", "docs/ARCHITECTURE.md"),
+                ("docs-adr-readme.md.tmpl", "docs/adr/README.md"),
+                ("docs-adr-template.md.tmpl", "docs/adr/_template.md"),
+            ]
+        )
+
     for tmpl, rel_dest in non_destructive_templates:
         render_template(
             tmpl,
@@ -564,12 +616,14 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
     if not args.no_pre_commit_install:
-        if shutil.which("pre-commit"):
+        search_path = augmented_path()
+        if shutil.which("pre-commit", path=search_path):
             log("pre-commit", f"Install hooks in {target_dir}", args.dry_run)
             if not args.dry_run:
                 res = subprocess.run(
                     ["pre-commit", "install"],
                     cwd=str(target_dir),
+                    env={**os.environ, "PATH": search_path},
                     capture_output=True,
                     text=True,
                     check=False,

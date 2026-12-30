@@ -80,6 +80,56 @@ VENDOR_API_KEYS = {
 }
 
 
+def fallback_bin_dirs() -> tuple[str, ...]:
+    return (
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        os.path.expanduser("~/.local/bin"),
+    )
+
+
+def augmented_path(base_path: str | None = None) -> str:
+    """Append common user/Homebrew bin dirs without shadowing active PATH entries."""
+    if base_path is None:
+        raw = os.environ.get("PATH")
+        if raw is None:
+            raw = os.defpath
+    else:
+        raw = base_path
+    parts = [p for p in raw.split(os.pathsep) if p]
+    seen = {os.path.normpath(p) for p in parts}
+    for extra in fallback_bin_dirs():
+        norm = os.path.normpath(extra)
+        if norm not in seen and Path(extra).is_dir():
+            parts.append(extra)
+            seen.add(norm)
+    return os.pathsep.join(parts)
+
+
+def resolve_default_check_cmd(repo: Path, base_ref: str | None = None) -> str:
+    """Detect whether the target commit's Makefile provides check, test, or both."""
+    text: str | None = None
+    if base_ref:
+        res = run_cmd(["git", "show", f"{base_ref}:Makefile"], repo)
+        if res.returncode == 0:
+            text = res.stdout
+    else:
+        makefile = repo / "Makefile"
+        if makefile.is_file():
+            text = makefile.read_text(encoding="utf-8", errors="replace")
+    if text is None:
+        return "make check && make test"
+    has_check = bool(re.search(r"^check\s*:(?!:?=)", text, re.MULTILINE))
+    has_test = bool(re.search(r"^test\s*:(?!:?=)", text, re.MULTILINE))
+    if has_check and has_test:
+        return "make check && make test"
+    if has_check:
+        return "make check"
+    if has_test:
+        return "make test"
+    return "make check && make test"
+
+
 def run_cmd(
     argv: list[str],
     cwd: Path,
@@ -190,8 +240,9 @@ def detect_agent(requested: str, custom_cmd: str | None) -> tuple[str, list[str]
         return "custom", shlex.split(custom_cmd)
 
     if requested == "auto":
+        search_path = augmented_path()
         for name in ("claude", "codex", "gemini", "agy"):
-            if shutil.which(name):
+            if shutil.which(name, path=search_path):
                 requested = name
                 break
         else:
@@ -416,6 +467,7 @@ def sanitized_builder_env(
         if vendor != keep_vendor:
             blocked.update(keys)
     env = {k: v for k, v in os.environ.items() if k not in blocked}
+    env["PATH"] = augmented_path(env.get("PATH"))
     env["SF_ITERATION"] = str(iteration)
     env["SF_WORKTREE"] = str(worktree)
     return env
@@ -426,7 +478,9 @@ def sanitized_check_env() -> dict[str, str]:
     blocked = set(ALWAYS_STRIPPED_BUILDER_ENV)
     for keys in VENDOR_API_KEYS.values():
         blocked.update(keys)
-    return {k: v for k, v in os.environ.items() if k not in blocked}
+    env = {k: v for k, v in os.environ.items() if k not in blocked}
+    env["PATH"] = augmented_path(env.get("PATH"))
+    return env
 
 
 def invoke_builder(
@@ -489,12 +543,14 @@ def run_critic_gate(
     timeout: float,
 ) -> tuple[str, str]:
     """Return (status: 'passed'|'blocked'|'timeout'|'error', output)."""
+    critic_env = {**os.environ, "PATH": augmented_path()}
     try:
         if critic_cmd:
             res = run_cmd(
                 ["/bin/sh", "-c", critic_cmd],
                 cwd=worktree,
                 timeout=max(1, int(timeout)),
+                env=critic_env,
             )
         else:
             argv = [
@@ -507,7 +563,9 @@ def run_critic_gate(
             ]
             if avoid_vendor:
                 argv.extend(["--avoid-vendor", avoid_vendor])
-            res = run_cmd(argv, cwd=worktree, timeout=max(1, int(timeout)))
+            res = run_cmd(
+                argv, cwd=worktree, timeout=max(1, int(timeout)), env=critic_env
+            )
     except subprocess.TimeoutExpired:
         return "timeout", f"Critic timed out after {int(timeout)}s"
 
@@ -534,6 +592,7 @@ def create_draft_pr(
             "Cannot open PR against detached/implicit HEAD; pass --base <branch>.",
         )
 
+    pr_env = {**os.environ, "PATH": augmented_path()}
     commit_msg = f"chore(fleet): {slugify(chore_label)}"
     if changed_paths:
         # Stage ONLY verified paths that still exist on disk or remain tracked in the index
@@ -598,7 +657,9 @@ def create_draft_pr(
                     False,
                     f"Refusing to commit unverified staged paths: {', '.join(sorted(unexpected))}",
                 )
-            commit_res = run_cmd(["git", "commit", "-m", commit_msg], worktree)
+            commit_res = run_cmd(
+                ["git", "commit", "-m", commit_msg], worktree, env=pr_env
+            )
             if commit_res.returncode != 0:
                 return False, f"git commit failed: {commit_res.stderr.strip()}"
 
@@ -606,7 +667,7 @@ def create_draft_pr(
     if ahead_res.returncode != 0 or ahead_res.stdout.strip() == "0":
         return False, "No commits ahead of base branch to open a PR."
 
-    push_res = run_cmd(["git", "push", "-u", "origin", branch], worktree)
+    push_res = run_cmd(["git", "push", "-u", "origin", branch], worktree, env=pr_env)
     if push_res.returncode != 0:
         return False, f"git push failed: {push_res.stderr.strip()}"
 
@@ -620,26 +681,31 @@ def create_draft_pr(
         f"- Check command: `{receipt['check_cmd']}` (PASS)\n"
         f"- Critic gate: `{receipt['critic_status']}`\n"
     )
-    pr_res = run_cmd(
-        [
-            "gh",
-            "pr",
-            "create",
-            "--draft",
-            "--base",
-            pr_base,
-            "--head",
-            branch,
-            "--title",
-            commit_msg,
-            "--body",
-            body,
-        ],
-        worktree,
-    )
+    try:
+        pr_res = run_cmd(
+            [
+                "gh",
+                "pr",
+                "create",
+                "--draft",
+                "--base",
+                pr_base,
+                "--head",
+                branch,
+                "--title",
+                commit_msg,
+                "--body",
+                body,
+            ],
+            worktree,
+            env=pr_env,
+        )
+    except FileNotFoundError as exc:
+        run_cmd(["git", "push", "origin", "--delete", branch], worktree, env=pr_env)
+        return False, f"gh CLI not found in PATH: {exc}"
     if pr_res.returncode != 0:
         # Avoid leaving an orphaned remote branch when PR creation fails.
-        run_cmd(["git", "push", "origin", "--delete", branch], worktree)
+        run_cmd(["git", "push", "origin", "--delete", branch], worktree, env=pr_env)
         return False, f"gh pr create failed: {pr_res.stderr.strip()}"
     return True, pr_res.stdout.strip()
 
@@ -716,8 +782,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--check-cmd",
-        default="make check && make test",
-        help="Deterministic gate command (default: 'make check && make test')",
+        default=None,
+        help="Deterministic gate command (default: auto-detected from Makefile, e.g. 'make check && make test' or 'make check')",
     )
     critic_group = parser.add_mutually_exclusive_group()
     critic_group.add_argument(
@@ -848,6 +914,8 @@ def main(argv: list[str] | None = None) -> int:
     nonce = uuid.uuid4().hex[:6]
     branch = args.branch or f"chore/fleet-{slugify(chore_label)}-{ts}-{nonce}"
 
+    check_cmd = args.check_cmd or resolve_default_check_cmd(repo, base_ref)
+
     receipt: dict[str, Any] = {
         "schema_version": 1,
         "repo": str(repo),
@@ -857,7 +925,7 @@ def main(argv: list[str] | None = None) -> int:
         "chore": chore_label,
         "agent": agent_name,
         "avoid_vendor": avoid_vendor or None,
-        "check_cmd": args.check_cmd,
+        "check_cmd": check_cmd,
         "critic_status": "skipped" if args.skip_critic else "pending",
         "limits": {
             "max_iterations": args.max_iterations,
@@ -954,7 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
                 base_prompt=base_prompt,
                 iteration=iteration,
                 max_iterations=args.max_iterations,
-                check_cmd=args.check_cmd,
+                check_cmd=check_cmd,
                 max_diff_lines=args.max_diff_lines,
                 last_feedback=last_feedback,
             )
@@ -1046,7 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
 
             check_budget = min(float(args.max_turn_seconds), rem)
             check_ok, check_timed_out, check_out = run_check_gate(
-                args.check_cmd, worktree, timeout=check_budget
+                check_cmd, worktree, timeout=check_budget
             )
             if check_timed_out:
                 reason = (
@@ -1072,7 +1140,7 @@ def main(argv: list[str] | None = None) -> int:
                     entry,
                     "check_failed",
                     state_key,
-                    f"Deterministic check failed (`{args.check_cmd}`):\n{check_out}",
+                    f"Deterministic check failed (`{check_cmd}`):\n{check_out}",
                 ):
                     break
                 continue
