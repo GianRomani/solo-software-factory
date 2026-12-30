@@ -32,8 +32,9 @@ def init_test_repo(repo: Path) -> None:
     subprocess.run(
         ["git", "config", "commit.gpgsign", "false"], cwd=str(repo), check=True
     )
+    (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
     (repo / "app.py").write_text("VALUE = 0\n", encoding="utf-8")
-    subprocess.run(["git", "add", "app.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "add", ".gitignore", "app.py"], cwd=str(repo), check=True)
     subprocess.run(
         ["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True
     )

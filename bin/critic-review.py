@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import urllib.parse
@@ -364,7 +365,12 @@ def https_post_json(
         raise ValueError(f"API path must start with '/': {path}")
 
     data = json.dumps(payload).encode("utf-8")
-    conn = http.client.HTTPSConnection(host, timeout=TIMEOUT_SECONDS)
+    # Strict HTTPS with default TLS verification and ALLOWED_API_HOSTS allowlist (Python 3.9+).
+    conn = http.client.HTTPSConnection(  # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected
+        host,
+        timeout=TIMEOUT_SECONDS,
+        context=ssl.create_default_context(),
+    )
     try:
         conn.request("POST", path, body=data, headers=headers)
         resp = conn.getresponse()
