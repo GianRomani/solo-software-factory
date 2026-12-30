@@ -1,0 +1,112 @@
+name: Continuous Integration & Security
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  schedule:
+    - cron: '0 0 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    name: Lint & Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint GitHub Workflows
+        uses: devops-actions/actionlint@ec02b36684b2f574f1d219ad0a43b082e46bf3e4 # v0.1.13
+
+      - name: Set up Python (uv)
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Run Pre-Commit Hooks
+        run: uvx pre-commit run --all-files
+
+      - name: Install Dependencies
+        run: |
+          if [ -f "uv.lock" ]; then
+            uv sync --frozen
+          elif [ -f "pyproject.toml" ]; then
+            uv sync
+          elif [ -f "requirements.txt" ]; then
+            uv pip install --system -r requirements.txt
+          fi
+
+      - name: Run Pytest (Concise Output)
+        run: |
+          if [ -d "tests" ]; then
+            uv run pytest -q --tb=short --no-header
+          else
+            echo "No 'tests' directory found. Skipping tests."
+          fi
+
+  semgrep-sast:
+    name: Semgrep SAST
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    container:
+      image: semgrep/semgrep:1.190.0
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run Semgrep Scan
+        run: semgrep scan --config p/default --metrics=off --error --sarif-output=semgrep-results.sarif .
+
+      - name: Upload Semgrep SARIF
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+        if: always() && github.event_name != 'pull_request'
+        continue-on-error: true
+        with:
+          sarif_file: semgrep-results.sarif
+
+  trivy-sca:
+    name: Trivy Dependency & Security Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run Trivy FS Scanner (Console - Vulns, Misconfig, Secrets)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'fs'
+          scanners: 'vuln,misconfig,secret'
+          ignore-unfixed: true
+          exit-code: '1'
+          format: 'table'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Run Trivy FS Scanner (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        if: always() && github.event_name != 'pull_request'
+        with:
+          scan-type: 'fs'
+          scanners: 'vuln,misconfig,secret'
+          ignore-unfixed: true
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy SARIF
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+        if: always() && github.event_name != 'pull_request'
+        continue-on-error: true
+        with:
+          sarif_file: trivy-results.sarif

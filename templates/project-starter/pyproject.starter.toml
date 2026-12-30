@@ -1,0 +1,35 @@
+[project]
+name = "__PROJECT_NAME__"
+version = "0.1.0"
+description = ""
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "mypy>=1.14.0",
+  "pytest>=8.3.0",
+  "ruff>=0.9.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+addopts = "-q --tb=short --no-header"
+testpaths = ["tests"]
+
+# Supply-chain / slopsquatting guard for newly added packages:
+# Run `uv add --exclude-newer "7 days" <pkg>` (or set `exclude-newer = "7 days"` under `[tool.uv]`)
+# so freshly published typosquatted/malicious packages cannot be pulled by coding agents.
+[tool.uv]
+exclude-newer = "7 days"

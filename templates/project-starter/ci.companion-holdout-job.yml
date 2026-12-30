@@ -1,0 +1,47 @@
+# Optional High-Stakes Holdout Job: Private Companion Repo (GitHub Free compatible — $0)
+#
+# Use this instead of same-repo `tests/holdout/` for apps with auth, payments, or external users.
+# Setup:
+#   1. Create a private companion repo (e.g., `<owner>/<repo>-holdouts`) containing `tests/holdout/`.
+#   2. Generate an SSH deploy key (read-only) on the companion repo and store the private key
+#      as `HOLDOUT_DEPLOY_KEY` in this app repo's Actions secrets.
+#   3. Replace `<OWNER>/<COMPANION_REPO>` below. Coding agents working in the app repo
+#      cannot read or hardcode against the holdout tests.
+
+  companion-holdout-e2e:
+    name: Companion Holdout E2E (Private Repo)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout App Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Checkout Private Companion Holdout Suite (Read-Only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: <OWNER>/<COMPANION_REPO>
+          ssh-key: ${{ secrets.HOLDOUT_DEPLOY_KEY }}
+          path: .companion-holdout
+          persist-credentials: false
+
+      - name: Set up Python (uv)
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install App Dependencies
+        run: uv sync --frozen
+
+      - name: Run Companion Holdout E2E Tests (Isolated Pytest Harness)
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: |
+          test -d .companion-holdout/tests/holdout || { echo "Error: companion holdout suite missing." >&2; exit 1; }
+          if [ -f .companion-holdout/tests/holdout/pytest.ini ]; then
+            uv run pytest --noconftest --rootdir=.companion-holdout/tests/holdout -c .companion-holdout/tests/holdout/pytest.ini .companion-holdout/tests/holdout
+          else
+            printf '[pytest]\n' > .companion-holdout/tests/holdout/.holdout-pytest.ini
+            uv run pytest --noconftest --rootdir=.companion-holdout/tests/holdout -c .companion-holdout/tests/holdout/.holdout-pytest.ini .companion-holdout/tests/holdout -q --tb=short --no-header
+          fi

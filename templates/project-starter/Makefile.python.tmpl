@@ -1,0 +1,31 @@
+.PHONY: check test critic agentshield
+
+check:
+	uv run ruff format --check .
+	uv run ruff check .
+	@if uv run python -c "import mypy" 2>/dev/null; then \
+		uv run mypy --ignore-missing-imports .; \
+	else \
+		echo "mypy not in local venv (runs via pre-commit/CI); skipping local mypy."; \
+	fi
+
+test:
+	@if [ -d tests ]; then \
+		uv run pytest -q --tb=short --no-header; \
+	else \
+		echo "No tests/ directory yet."; \
+	fi
+
+critic:
+	@if command -v critic-review.py >/dev/null 2>&1; then \
+		critic-review.py --base main; \
+	else \
+		echo "critic-review.py not found on PATH. Run solo-software-factory/install.sh first."; exit 1; \
+	fi
+
+agentshield:
+	@if command -v agentshield-check.sh >/dev/null 2>&1; then \
+		agentshield-check.sh .; \
+	else \
+		npx --yes ecc-agentshield@1.6.0 scan --path . --min-severity high; \
+	fi

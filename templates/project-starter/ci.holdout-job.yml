@@ -1,0 +1,53 @@
+
+  holdout-e2e:
+    name: Holdout E2E (Pinned to Base Branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout PR / Branch Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore Immutable Holdout Suite from Base Branch (PR runs)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          git rev-parse --verify "origin/${BASE_REF}" >/dev/null
+          HOLDOUT_FILES=$(git ls-tree -r --name-only "origin/${BASE_REF}" -- tests/holdout)
+          if [ -n "$HOLDOUT_FILES" ]; then
+            rm -rf tests/holdout
+            git checkout "origin/${BASE_REF}" -- tests/holdout
+          else
+            echo "Bootstrap PR: tests/holdout not yet on origin/${BASE_REF}; running PR copy."
+          fi
+
+      - name: Set up Python (uv)
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install Dependencies
+        run: |
+          if [ -f "uv.lock" ]; then
+            uv sync --frozen
+          elif [ -f "pyproject.toml" ]; then
+            uv sync
+          elif [ -f "requirements.txt" ]; then
+            uv venv && uv pip install -r requirements.txt
+          fi
+
+      - name: Run Holdout E2E Tests (Isolated Pytest Harness)
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: |
+          test -d tests/holdout || { echo "Error: tests/holdout directory missing." >&2; exit 1; }
+          if [ -f tests/holdout/pytest.ini ]; then
+            uv run pytest --noconftest --rootdir=tests/holdout -c tests/holdout/pytest.ini tests/holdout -q --tb=short --no-header
+          else
+            printf '[pytest]\n' > tests/holdout/.holdout-pytest.ini
+            uv run pytest --noconftest --rootdir=tests/holdout -c tests/holdout/.holdout-pytest.ini tests/holdout -q --tb=short --no-header
+          fi

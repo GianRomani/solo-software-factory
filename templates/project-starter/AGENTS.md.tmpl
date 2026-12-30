@@ -1,0 +1,30 @@
+# AGENTS.md — __PROJECT_NAME__
+
+Short operational contract for coding agents. Keep under 100 lines; grow reactively only after an observed mistake.
+
+## Stack & Commands
+- **Stack:** __STACK_LABEL__
+- **Fast check (lint + types):** `make check`
+- **Tests (concise output):** `make test`
+- **Pre-review critic:** `make critic`
+- **Agent config audit:** `make agentshield`
+
+## Invariants (Do Not Break)
+1. Never weaken type checks, lint rules, or test assertions just to make CI green.
+2. Never commit secrets, `.env*`, or `.notes/` (local-only notebook).
+3. Before touching >3 files, write a 10-line NLSpec in `.notes/decisions/` (or the Linear issue) covering goal, non-goals, invariants, and executable DoD checks.
+4. Keep diffs focused on one task; prefer isolated `git worktree`s for parallel or risky edits.
+5. Run `make check && make test` before reporting completion; cite exact command results.
+
+## Skills & Local Context
+- Global skills are auto-discovered from your coding agent's skills directory (synced via `solo-software-factory/install.sh`).
+- Project-local skill overrides (if any) live in `.agents/skills.json` using repo-relative paths.
+- Local ADRs, reviews, and scratch context live in `.notes/` (`decisions/`, `reviews/`, `knowledge/`).
+
+## Issue Tracker & GitHub Configuration
+- Team ID (optional, for Linear sync): `__TEAM_ID__`
+- Project ID (optional, for Linear sync): `__PROJECT_ID__`
+- Branch flow: `git checkout -b <branch>` -> incremental commits -> `gh pr create` -> link issue.
+
+## Learned Guardrails (Append Only After Real Agent Mistakes)
+- _(None yet — add one crisp bullet whenever an agent hits a repeatable pitfall in this repo.)_

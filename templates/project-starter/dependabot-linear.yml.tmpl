@@ -1,0 +1,58 @@
+name: Sync Dependabot PRs to Linear
+
+# Note: For Dependabot PRs on `pull_request`, GitHub exposes Dependabot secrets
+# (Settings -> Secrets and variables -> Dependabot -> LINEAR_TOKEN).
+on:
+  pull_request:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  create-linear-ticket:
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create Linear Issue
+        env:
+          LINEAR_TOKEN: ${{ secrets.LINEAR_TOKEN }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          TEAM_ID: "__TEAM_ID__"
+          PROJECT_ID: "__PROJECT_ID__"
+        run: |
+          if [ -z "$LINEAR_TOKEN" ]; then
+            echo "LINEAR_TOKEN Dependabot secret not configured; skipping Linear sync."
+            exit 0
+          fi
+
+          if [ -n "$PROJECT_ID" ]; then
+            JSON_PAYLOAD=$(jq -n \
+              --arg title "Dependabot: $PR_TITLE" \
+              --arg url "$PR_URL" \
+              --arg team "$TEAM_ID" \
+              --arg project "$PROJECT_ID" \
+              '{
+                query: "mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier url } } }",
+                variables: { input: { title: $title, description: ("GitHub PR: " + $url + "\nOpened by Dependabot."), teamId: $team, projectId: $project } }
+              }')
+          else
+            JSON_PAYLOAD=$(jq -n \
+              --arg title "Dependabot: $PR_TITLE" \
+              --arg url "$PR_URL" \
+              --arg team "$TEAM_ID" \
+              '{
+                query: "mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { id identifier url } } }",
+                variables: { input: { title: $title, description: ("GitHub PR: " + $url + "\nOpened by Dependabot."), teamId: $team } }
+              }')
+          fi
+
+          RESPONSE=$(curl -fsSL -X POST https://api.linear.app/graphql \
+            -H "Content-Type: application/json" \
+            -H "Authorization: $LINEAR_TOKEN" \
+            -d "$JSON_PAYLOAD")
+
+          if ! echo "$RESPONSE" | jq -e '.data.issueCreate.success == true' >/dev/null; then
+            echo "Linear GraphQL error: $RESPONSE" >&2
+            exit 1
+          fi
