@@ -502,6 +502,74 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
             self.assertEqual(pc_res.returncode, 0, pc_res.stderr)
             self.assertIn("Cowardly refusing hooksPath", pc_res.stderr)
 
+            # 7. --retrofit skips AGENTS.md when CLAUDE.md already exists (unless --force)
+            #    and honors --no-docs independently
+            claude_repo = root / "claude-repo"
+            claude_repo.mkdir()
+            (claude_repo / "CLAUDE.md").write_text(
+                "# Project Contract\n", encoding="utf-8"
+            )
+            claude_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(SETUP_SCRIPT),
+                    "--retrofit",
+                    str(claude_repo),
+                    "--stack",
+                    "python",
+                    "--no-pre-commit-install",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(claude_res.returncode, 0, claude_res.stderr)
+            self.assertFalse((claude_repo / "AGENTS.md").exists())
+            self.assertTrue((claude_repo / "docs" / "ARCHITECTURE.md").is_file())
+            self.assertTrue((claude_repo / "Makefile").is_file())
+
+            # --force overrides the CLAUDE.md skip and creates AGENTS.md
+            claude_force = subprocess.run(
+                [
+                    sys.executable,
+                    str(SETUP_SCRIPT),
+                    "--retrofit",
+                    str(claude_repo),
+                    "--stack",
+                    "python",
+                    "--force",
+                    "--no-pre-commit-install",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(claude_force.returncode, 0, claude_force.stderr)
+            self.assertTrue((claude_repo / "AGENTS.md").is_file())
+
+            # --no-docs skips docs/ even when CLAUDE.md is absent (creates AGENTS.md)
+            vault_repo = root / "vault-repo"
+            vault_repo.mkdir()
+            vault_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(SETUP_SCRIPT),
+                    "--retrofit",
+                    str(vault_repo),
+                    "--stack",
+                    "python",
+                    "--no-docs",
+                    "--no-pre-commit-install",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(vault_res.returncode, 0, vault_res.stderr)
+            self.assertTrue((vault_repo / "AGENTS.md").is_file())
+            self.assertFalse((vault_repo / "docs").exists())
+            self.assertTrue((vault_repo / "Makefile").is_file())
+
     def test_install_script_dry_run_and_custom_targets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ssf-inst-") as tmp:
             root = Path(tmp)

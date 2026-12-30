@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SYSTEM_DIR = Path(__file__).resolve().parent.parent / "bin"
@@ -376,6 +377,34 @@ class CriticReviewTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(prot.returncode, 2)
+
+    def test_augmented_path_preserves_order_deduplicates_and_propagates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="critic-path-") as tmp:
+            root = Path(tmp)
+            active_bin = root / "active-bin"
+            extra_bin = root / "extra-bin"
+            active_bin.mkdir()
+            extra_bin.mkdir()
+            with unittest.mock.patch.object(
+                critic_review,
+                "fallback_bin_dirs",
+                return_value=(str(active_bin), str(extra_bin)),
+            ):
+                aug = critic_review.augmented_path(
+                    f"{active_bin}/::{os.defpath}"
+                ).split(os.pathsep)
+                self.assertEqual(aug[0], f"{active_bin}/")
+                self.assertIn(str(extra_bin), aug)
+                self.assertEqual(
+                    sum(1 for p in aug if os.path.normpath(p) == str(active_bin)), 1
+                )
+                self.assertNotIn("", aug)
+                with unittest.mock.patch.dict(os.environ, {"PATH": str(active_bin)}):
+                    critic_path = critic_review.sanitized_critic_env("claude")[
+                        "PATH"
+                    ].split(os.pathsep)
+                    self.assertEqual(critic_path[0], str(active_bin))
+                    self.assertIn(str(extra_bin), critic_path)
 
 
 if __name__ == "__main__":

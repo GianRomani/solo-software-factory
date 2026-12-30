@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SYSTEM_DIR = Path(__file__).resolve().parent.parent / "bin"
@@ -75,6 +76,15 @@ class WorktreeLoopTests(unittest.TestCase):
             self.addCleanup(
                 worktree_loop.cleanup_worktree, self.repo, Path(wt_str), branch, True
             )
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(self.repo),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
 
     def git_branches(self) -> list[str]:
         out = subprocess.run(
@@ -171,6 +181,104 @@ class WorktreeLoopTests(unittest.TestCase):
         self.assertEqual(receipt["status"], "dry_run")
         self.assertEqual(receipt["avoid_vendor"], "anthropic")
         self.assertEqual(self.git_branches(), ["main"])
+
+        # Auto-detects check_cmd across all Makefile shapes & ignores Make variable assignments
+        self.assertEqual(
+            worktree_loop.resolve_default_check_cmd(self.repo),
+            "make check && make test",
+        )
+        (self.repo / "Makefile").write_text(
+            "test := pytest\ncheck ::= ruff\n\ncheck:\n\t@echo ok\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            worktree_loop.resolve_default_check_cmd(self.repo), "make check"
+        )
+        (self.repo / "Makefile").write_text(
+            "check := ruff\n\ntest:\n\t@echo ok\n", encoding="utf-8"
+        )
+        self.assertEqual(
+            worktree_loop.resolve_default_check_cmd(self.repo), "make test"
+        )
+        (self.repo / "Makefile").write_text(
+            ".PHONY: build\n\nbuild:\n\t@echo ok\n", encoding="utf-8"
+        )
+        self.assertEqual(
+            worktree_loop.resolve_default_check_cmd(self.repo),
+            "make check && make test",
+        )
+
+        # Commit a check-only Makefile on main, then dirty working tree with test: —
+        # CLI dry-run against --base main must inspect main:Makefile, not uncommitted edits.
+        (self.repo / "Makefile").write_text(
+            ".PHONY: check\n\ncheck:\n\t@echo ok\n", encoding="utf-8"
+        )
+        self.git("add", "Makefile")
+        self.git("commit", "-m", "add check-only Makefile")
+        (self.repo / "Makefile").write_text(
+            ".PHONY: check test\n\ncheck:\n\t@echo ok\ntest:\n\t@echo ok\n",
+            encoding="utf-8",
+        )
+        rc_auto, receipt_auto, stderr_auto = self.run_loop(
+            [
+                "--chore",
+                "doc-sync",
+                "--agent",
+                "claude",
+                "--base",
+                "main",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(rc_auto, 0, stderr_auto)
+        self.assertEqual(receipt_auto["check_cmd"], "make check")
+
+        rc_override, receipt_override, stderr_override = self.run_loop(
+            [
+                "--chore",
+                "doc-sync",
+                "--agent",
+                "claude",
+                "--base",
+                "main",
+                "--check-cmd",
+                "pytest -q",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(rc_override, 0, stderr_override)
+        self.assertEqual(receipt_override["check_cmd"], "pytest -q")
+
+        # augmented_path preserves active PATH ordering (no shadowing), strips empty segments,
+        # deduplicates trailing slashes, and propagates to sanitized builder/check envs.
+        active_bin = self.root / "active-bin"
+        extra_bin = self.root / "extra-bin"
+        active_bin.mkdir()
+        extra_bin.mkdir()
+        with unittest.mock.patch.object(
+            worktree_loop,
+            "fallback_bin_dirs",
+            return_value=(str(active_bin), str(extra_bin)),
+        ):
+            raw_path = f"{active_bin}/::{os.defpath}"
+            aug = worktree_loop.augmented_path(raw_path).split(os.pathsep)
+            self.assertEqual(aug[0], f"{active_bin}/")
+            self.assertIn(str(extra_bin), aug)
+            self.assertEqual(
+                sum(1 for p in aug if os.path.normpath(p) == str(active_bin)), 1
+            )
+            self.assertNotIn("", aug)
+            with unittest.mock.patch.dict(os.environ, {"PATH": str(active_bin)}):
+                builder_path = worktree_loop.sanitized_builder_env(
+                    "claude", 1, self.repo
+                )["PATH"].split(os.pathsep)
+                check_path = worktree_loop.sanitized_check_env()["PATH"].split(
+                    os.pathsep
+                )
+                self.assertEqual(builder_path[0], str(active_bin))
+                self.assertIn(str(extra_bin), builder_path)
+                self.assertEqual(check_path[0], str(active_bin))
+                self.assertIn(str(extra_bin), check_path)
 
     def test_open_pr_with_skip_critic_rejected(self) -> None:
         rc, _, stderr = self.run_loop(
@@ -702,6 +810,47 @@ subprocess.run(["git", "rm", "obsolete.py"], check=True)
             check=True,
         ).stdout
         self.assertNotIn("chore/fail-pr-cleanup", remote_heads)
+
+        # 3. Missing `gh` binary (FileNotFoundError) also cleans up pushed remote branch
+        missing_gh_branch = "chore/missing-gh-cleanup"
+        self.git("checkout", "-b", missing_gh_branch, "main")
+        (self.repo / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
+        real_run_cmd = worktree_loop.run_cmd
+
+        def fake_run_cmd(argv, cwd, timeout=None, input_text=None, env=None):
+            if argv and argv[0] == "gh":
+                raise FileNotFoundError("gh")
+            return real_run_cmd(
+                argv, cwd, timeout=timeout, input_text=input_text, env=env
+            )
+
+        with unittest.mock.patch.object(
+            worktree_loop, "run_cmd", side_effect=fake_run_cmd
+        ):
+            ok_pr, detail_pr = worktree_loop.create_draft_pr(
+                worktree=self.repo,
+                branch=missing_gh_branch,
+                base_ref="main",
+                chore_label="doc-sync",
+                changed_paths=["app.py"],
+                allow_protected_paths=False,
+                receipt={
+                    "iterations": 1,
+                    "diff_lines": 2,
+                    "check_cmd": "make check",
+                    "critic_status": "passed",
+                },
+            )
+        self.git("checkout", "main")
+        self.assertFalse(ok_pr)
+        self.assertIn("gh CLI not found", detail_pr)
+        remote_heads_after = subprocess.run(
+            ["git", "ls-remote", "--heads", str(bare_remote)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertNotIn(missing_gh_branch, remote_heads_after)
 
     def test_critic_feedback_loop_blocks_then_passes(self) -> None:
         fix_agent = write_exec_script(
