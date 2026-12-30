@@ -31,7 +31,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CHORES_DIR = (SCRIPT_DIR.parent / "templates" / "fleet-chores").resolve()
@@ -44,9 +44,9 @@ PROTECTED_WORKTREE_PREFIXES = (".github/workflows/", "tests/holdout/")
 def run_cmd(
     argv: list[str],
     cwd: Path,
-    timeout: Optional[int] = None,
-    input_text: Optional[str] = None,
-    env: Optional[dict[str, str]] = None,
+    timeout: int | None = None,
+    input_text: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv,
@@ -65,7 +65,7 @@ def slugify(text: str) -> str:
     return cleaned[:40] or "chore"
 
 
-def validate_git_ref_name(value: Optional[str], flag: str) -> None:
+def validate_git_ref_name(value: str | None, flag: str) -> None:
     if value is None:
         return
     if (
@@ -77,7 +77,7 @@ def validate_git_ref_name(value: Optional[str], flag: str) -> None:
         raise ValueError(f"Invalid {flag} ref '{value}'.")
 
 
-def resolve_base_ref(repo: Path, base: Optional[str]) -> str:
+def resolve_base_ref(repo: Path, base: str | None) -> str:
     validate_git_ref_name(base, "--base")
     candidates = [base] if base else ["main", "master", "HEAD"]
     for ref in candidates:
@@ -92,10 +92,10 @@ def resolve_base_ref(repo: Path, base: Optional[str]) -> str:
 
 
 def load_task_prompt(
-    chore: Optional[str],
-    prompt_file: Optional[str],
-    prompt_text: Optional[str],
-    extra_context: Optional[str],
+    chore: str | None,
+    prompt_file: str | None,
+    prompt_text: str | None,
+    extra_context: str | None,
 ) -> tuple[str, str]:
     sources = [bool(chore), bool(prompt_file), bool(prompt_text)]
     if sum(sources) != 1:
@@ -132,7 +132,7 @@ def load_task_prompt(
     return label, body
 
 
-def detect_agent(requested: str, custom_cmd: Optional[str]) -> tuple[str, list[str]]:
+def detect_agent(requested: str, custom_cmd: str | None) -> tuple[str, list[str]]:
     if requested == "custom":
         if not custom_cmd or not shlex.split(custom_cmd):
             raise ValueError("--agent custom requires a non-empty --agent-cmd.")
@@ -173,9 +173,7 @@ def compute_worktree_state(worktree: Path, base_sha: str) -> tuple[str, int, lis
         )
 
     changed_paths: set[str] = {
-        (n.strip()[2:] if n.strip().startswith("./") else n.strip())
-        for n in names_res.stdout.splitlines()
-        if n.strip()
+        n.strip().removeprefix("./") for n in names_res.stdout.splitlines() if n.strip()
     }
     untracked_parts: list[str] = []
     untracked_lines = 0
@@ -190,11 +188,11 @@ def compute_worktree_state(worktree: Path, base_sha: str) -> tuple[str, int, lis
         rel = entry[3:]
         # Renamed/copied entries have an extra NUL-terminated original path
         if code[0] in {"R", "C"} or code[1] in {"R", "C"}:
-            changed_paths.add(rel[2:] if rel.startswith("./") else rel)
+            changed_paths.add(rel.removeprefix("./"))
             i += 1
             continue
         if code == "??":
-            changed_paths.add(rel[2:] if rel.startswith("./") else rel)
+            changed_paths.add(rel.removeprefix("./"))
             p = worktree / rel
             if p.is_symlink():
                 untracked_parts.append(f"SYMLINK:{rel}->{os.readlink(p)}")
@@ -239,7 +237,7 @@ def build_iteration_prompt(
     max_iterations: int,
     check_cmd: str,
     max_diff_lines: int,
-    last_feedback: Optional[str],
+    last_feedback: str | None,
 ) -> str:
     sections = [
         f"## Loop Iteration {iteration}/{max_iterations}",
@@ -271,12 +269,12 @@ def invoke_builder(
     prompt: str,
     worktree: Path,
     timeout: float,
-    model: Optional[str],
+    model: str | None,
     iteration: int,
 ) -> subprocess.CompletedProcess[str]:
     argv = list(agent_argv)
     int_timeout = max(1, int(timeout))
-    stdin_payload: Optional[str] = prompt
+    stdin_payload: str | None = prompt
     if agent_name == "agy":
         argv.extend(["--print-timeout", f"{int_timeout}s"])
         if model:
@@ -315,10 +313,10 @@ def run_check_gate(
 
 
 def run_critic_gate(
-    critic_cmd: Optional[str],
+    critic_cmd: str | None,
     worktree: Path,
     base_ref: str,
-    avoid_vendor: Optional[str],
+    avoid_vendor: str | None,
     timeout: float,
 ) -> tuple[str, str]:
     """Return (status: 'passed'|'blocked'|'timeout'|'error', output)."""
@@ -435,7 +433,7 @@ def cleanup_worktree(
     return warnings
 
 
-def write_receipt(receipt: dict[str, Any], receipt_path: Optional[str]) -> None:
+def write_receipt(receipt: dict[str, Any], receipt_path: str | None) -> None:
     rendered = json.dumps(receipt, indent=2)
     if receipt_path:
         p = Path(receipt_path)
@@ -448,7 +446,7 @@ def remaining_wall_seconds(start_time: float, max_wall_seconds: int) -> float:
     return max_wall_seconds - (time.monotonic() - start_time)
 
 
-def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run a bounded agent chore inside an isolated git worktree with circuit breakers."
     )
@@ -565,7 +563,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
     if (
@@ -606,7 +604,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.chore, args.prompt_file, args.prompt, args.context
         )
         agent_name, agent_argv = detect_agent(args.agent, args.agent_cmd)
-    except Exception as exc:
+    except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -664,9 +662,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
 
     start_time = time.monotonic()
-    prev_state_key: Optional[str] = None
-    last_feedback: Optional[str] = None
-    last_failure_kind: Optional[str] = None
+    prev_state_key: str | None = None
+    last_feedback: str | None = None
+    last_failure_kind: str | None = None
     exit_code = 2
     delete_branch_on_cleanup = True
 

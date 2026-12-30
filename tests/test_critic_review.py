@@ -64,6 +64,12 @@ class CriticRiskClassifierTests(unittest.TestCase):
         )
         self.assertEqual(wide["tier"], "HIGH")
 
+    def test_https_post_json_rejects_disallowed_host_and_path(self) -> None:
+        with self.assertRaises(ValueError):
+            critic_review.https_post_json("example.com", "/v1/test", {}, {})
+        with self.assertRaises(ValueError):
+            critic_review.https_post_json("api.anthropic.com", "v1/messages", {}, {})
+
 
 if __name__ == "__main__":
     unittest.main()

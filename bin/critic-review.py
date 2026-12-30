@@ -13,19 +13,33 @@ to an alternate model CLI or HTTP API in strict read-only adversarial critic mod
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
-import urllib.error
-import urllib.request
+import urllib.parse
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 DEFAULT_MAX_DIFF_CHARS = 80_000
 TIMEOUT_SECONDS = 180
+
+ALLOWED_API_HOSTS = frozenset(
+    {
+        "api.anthropic.com",
+        "api.openai.com",
+        "generativelanguage.googleapis.com",
+    }
+)
+
+API_ENV_VARS = {
+    "anthropic-api": "ANTHROPIC_API_KEY",
+    "openai-api": "OPENAI_API_KEY",
+    "gemini-api": "GEMINI_API_KEY",
+}
 
 PROTECTED_PATH_PREFIXES = (
     ".github/workflows/",
@@ -126,7 +140,7 @@ def run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
 
 
 def resolve_diff(
-    repo: Path, base: Optional[str], staged: bool
+    repo: Path, base: str | None, staged: bool
 ) -> tuple[str, str, list[str]]:
     if staged:
         res = run_git(["diff", "--cached", "--no-color"], repo)
@@ -193,7 +207,7 @@ def classify_pr_risk(changed_files: list[str], changed_lines: int) -> dict[str, 
     medium_reasons: list[str] = []
 
     for rel in changed_files:
-        norm = rel[2:] if rel.startswith("./") else rel
+        norm = rel.removeprefix("./")
         if norm.startswith(PROTECTED_PATH_PREFIXES) or norm in PROTECTED_EXACT_FILES:
             protected_hits.append(norm)
             high_reasons.append(f"protected path modified: {norm}")
@@ -258,7 +272,7 @@ def classify_pr_risk(changed_files: list[str], changed_lines: int) -> dict[str, 
     }
 
 
-def available_backends(avoid_vendor: Optional[str]) -> list[str]:
+def available_backends(avoid_vendor: str | None) -> list[str]:
     order = [
         "claude",
         "codex",
@@ -273,11 +287,7 @@ def available_backends(avoid_vendor: Optional[str]) -> list[str]:
         if name in {"claude", "codex", "pi", "gemini"}:
             if shutil.which(name):
                 found.append(name)
-        elif name == "anthropic-api" and os.environ.get("ANTHROPIC_API_KEY"):
-            found.append(name)
-        elif name == "openai-api" and os.environ.get("OPENAI_API_KEY"):
-            found.append(name)
-        elif name == "gemini-api" and os.environ.get("GEMINI_API_KEY"):
+        elif name in API_ENV_VARS and os.environ.get(API_ENV_VARS[name]):
             found.append(name)
 
     if avoid_vendor:
@@ -290,7 +300,7 @@ def available_backends(avoid_vendor: Optional[str]) -> list[str]:
 def build_user_prompt(
     diff_label: str,
     diff_text: str,
-    spec_text: Optional[str],
+    spec_text: str | None,
     truncated: bool,
     risk: dict[str, Any],
 ) -> str:
@@ -309,7 +319,7 @@ def build_user_prompt(
     return "\n\n".join(parts)
 
 
-def invoke_cli(backend: str, model: Optional[str], full_prompt: str) -> str:
+def invoke_cli(backend: str, model: str | None, full_prompt: str) -> str:
     if backend == "claude":
         cmd = ["claude", "-p", "--output-format", "text"]
         if model:
@@ -345,28 +355,44 @@ def invoke_cli(backend: str, model: Optional[str], full_prompt: str) -> str:
     return proc.stdout.strip()
 
 
-def http_post_json(
-    url: str, headers: dict[str, str], payload: dict[str, object]
+def https_post_json(
+    host: str, path: str, headers: dict[str, str], payload: dict[str, object]
 ) -> dict[str, object]:
+    if host not in ALLOWED_API_HOSTS:
+        raise ValueError(f"Disallowed API host: {host}")
+    if not path.startswith("/"):
+        raise ValueError(f"API path must start with '/': {path}")
+
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    conn = http.client.HTTPSConnection(host, timeout=TIMEOUT_SECONDS)
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:500]
-        raise RuntimeError(f"HTTP {exc.code} from {url}: {body}") from exc
+        conn.request("POST", path, body=data, headers=headers)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="replace")
+        if resp.status >= 400:
+            raise RuntimeError(
+                f"HTTP {resp.status} from https://{host}{path}: {body[:500]}"
+            )
+        parsed = json.loads(body)
+        if not isinstance(parsed, dict):
+            raise TypeError(
+                f"Unexpected JSON response shape from https://{host}{path}."
+            )
+        return parsed
+    finally:
+        conn.close()
 
 
 def invoke_api(
-    backend: str, model: Optional[str], system_prompt: str, user_prompt: str
+    backend: str, model: str | None, system_prompt: str, user_prompt: str
 ) -> str:
     if backend == "anthropic-api":
         chosen = model or os.environ.get(
             "CRITIC_ANTHROPIC_MODEL", "claude-sonnet-4-20250514"
         )
-        resp = http_post_json(
-            "https://api.anthropic.com/v1/messages",
+        resp = https_post_json(
+            "api.anthropic.com",
+            "/v1/messages",
             headers={
                 "Content-Type": "application/json",
                 "x-api-key": os.environ["ANTHROPIC_API_KEY"],
@@ -390,8 +416,9 @@ def invoke_api(
 
     if backend == "openai-api":
         chosen = model or os.environ.get("CRITIC_OPENAI_MODEL", "o4-mini")
-        resp = http_post_json(
-            "https://api.openai.com/v1/chat/completions",
+        resp = https_post_json(
+            "api.openai.com",
+            "/v1/chat/completions",
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}",
@@ -413,9 +440,11 @@ def invoke_api(
 
     if backend == "gemini-api":
         chosen = model or os.environ.get("CRITIC_GEMINI_MODEL", "gemini-2.5-pro")
+        safe_model = urllib.parse.quote(chosen, safe=".-_")
         api_key = os.environ["GEMINI_API_KEY"]
-        resp = http_post_json(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{chosen}:generateContent",
+        resp = https_post_json(
+            "generativelanguage.googleapis.com",
+            f"/v1beta/models/{safe_model}:generateContent",
             headers={
                 "Content-Type": "application/json",
                 "x-goog-api-key": api_key,
@@ -447,7 +476,7 @@ def parse_verdict(report: str) -> str:
     return "UNKNOWN"
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Cross-model adversarial critic & PR risk classifier."
     )
@@ -550,7 +579,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         truncated = True
 
-    spec_text: Optional[str] = None
+    spec_text: str | None = None
     if args.spec:
         spec_path = Path(args.spec)
         if not spec_path.is_file():
@@ -609,7 +638,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             full_prompt = f"{system_prompt}\n\n{user_prompt}"
             report = invoke_cli(chosen_backend, args.model, full_prompt)
-    except Exception as exc:
+    except (
+        RuntimeError,
+        TypeError,
+        ValueError,
+        OSError,
+        KeyError,
+        subprocess.TimeoutExpired,
+        json.JSONDecodeError,
+        http.client.HTTPException,
+    ) as exc:
         print(f"Critic execution error ({chosen_backend}): {exc}", file=sys.stderr)
         return 1
 
