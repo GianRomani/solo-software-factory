@@ -1,6 +1,6 @@
 # Limitations & Future Ideas
 
-This kit is intentionally thin (`Build to Delete`) and optimized for **solo developers on GitHub Free**. Below are the known limitations today and concrete, low-complexity ideas for future iterations.
+This kit is intentionally thin (`Build to Delete`) and designed for **solo developers** without paid SaaS dependencies (tested on GitHub Free). Below are the known limitations today and concrete, low-complexity ideas for future iterations.
 
 ## 1. Deterministic PR Risk Classifier (`bin/critic-review.py`)
 Currently, `classify_pr_risk()` inspects **file paths**, **file count**, and **changed line count** only.
@@ -12,7 +12,7 @@ Currently, `classify_pr_risk()` inspects **file paths**, **file count**, and **c
 - **Limitation — Local-only visibility:** The risk tier currently prints locally when running `critic-review.py --classify-only` or `make critic`.
   - *Future idea:* Add a zero-cost GitHub Actions step that writes a compact `LOW` / `MEDIUM` / `HIGH` risk card into `$GITHUB_STEP_SUMMARY` on every PR.
 
-## 2. Same-Repo Holdouts vs. GitHub Free Constraints
+## 2. Same-Repo Holdouts & Private-Repo Rulesets
 - **Limitation — Same-repo workflow tampering:** On GitHub Free **private** repos, server-side Branch Protection / Repository Rulesets and `CODEOWNERS` enforcement are unavailable (they require GitHub Pro for private repos, though they are **free** on public repos). In a same-repo setup, a PR can still modify `.github/workflows/ci.yml` itself, and an agent can read `tests/holdout/` to hardcode against fixtures.
   - *Mitigation included today:* `worktree-loop.py` halts unattended runs touching `.github/workflows/` or `tests/holdout/`, `critic-review.py` flags them as `HIGH` risk, and `holdout-e2e` runs pytest isolated (`--noconftest`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, immutable `tests/holdout/pytest.ini`).
   - *Free upgrade for high-stakes private apps (auth/payments):* Use [`templates/project-starter/ci.companion-holdout-job.yml`](../templates/project-starter/ci.companion-holdout-job.yml) to store holdout tests in a separate private companion repo checked out read-only via a Deploy Key ($0 on GitHub Free).

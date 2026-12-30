@@ -1,78 +1,74 @@
 # Solo Software Factory
 
-A thin, dependency-free **Software Factory starter kit** designed for solo developers working with AI coding agents on **GitHub Free**.
+A lightweight, dependency-free **Software Factory starter kit** for solo developers building and maintaining projects with AI coding agents.
 
-Built around **Build to Delete**: plain Python stdlib + Bash scripts, `git worktree`s, GitHub Actions, and harness-agnostic `SKILL.md` files—zero custom orchestration platforms, zero vendor lock-in, zero paid SaaS required.
+Built on **Build to Delete**: plain Python stdlib + Bash scripts, `git worktree`s, GitHub Actions, and portable `SKILL.md` modules — no orchestration platform, no vendor lock-in, and no paid SaaS required (works out of the box on GitHub Free).
 
 ```mermaid
 graph LR
-    Spec[10-Line NLSpec] --> WT[Isolated git worktree]
-    WT --> Det[Deterministic CI: ruff/mypy/biome/pytest]
-    Det -->|Fail| WT
-    Det -->|Pass| Risk[PR Risk Tier + Cross-Model Critic]
-    Risk -->|BLOCK| WT
-    Risk -->|PASS| Hold[Main-Pinned Holdout E2E]
-    Hold -->|Pass| Merge[Human Review & Merge]
+    Spec[10-Line Spec] --> WT[Isolated Worktree]
+    WT --> CI[Deterministic CI]
+    CI -->|Fail| WT
+    CI -->|Pass| Critic[Risk Tier + Cross-Model Critic]
+    Critic -->|BLOCK| WT
+    Critic -->|PASS| Holdout[Main-Pinned Holdout E2E]
+    Holdout -->|Pass| Merge[Human Review & Merge]
 ```
 
 ## What You Get
-1. **Golden-Path Project Starter (`bin/setup-project.sh` + `templates/project-starter/`)**
-   - Scaffolds new repos (`--new`) or non-destructively retrofits existing ones (`--retrofit`) for **Python**, **TypeScript/Web**, or **Universal** stacks.
-   - Bakes in 40-char SHA-pinned GitHub Actions CI (`actionlint`, Semgrep `p/default`, Trivy `vuln,misconfig,secret`, job-scoped least-privilege permissions), pre-commit (`gitleaks`, `typos`, `ruff-check`/`ruff-format`, `mypy`, `biome`, strict `tsc`), Dependabot 7-day cooldown + `[tool.uv] exclude-newer = "7 days"` slopsquatting guard, optional AgentShield (`--with-agentshield`), optional base-branch-pinned Holdout E2E (`--with-holdout`), concise `<60`-line `AGENTS.md`, `Makefile`, 10-line NLSpec template, and gitignored `.notes/`.
-2. **PR Risk Classifier & Cross-Model Critic (`bin/critic-review.py`)**
-   - Deterministically classifies diffs into **`LOW` / `MEDIUM` / `HIGH`** risk (flagging protected factory files, ADRs, DB/schema, auth/security, public APIs, infra, and large blast radii).
-   - Auto-enables a 4-point **Mini Threat Check** on `HIGH`-risk PRs and invokes an alternate model CLI (`claude`, `codex`, `pi`, `gemini`) or direct provider API (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`) before human review.
-3. **Bounded Fleet Worktree Loop (`bin/worktree-loop.py` + `templates/fleet-chores/`)**
-   - Runs boring recurring chores (`dep-bump-fix`, `regression-test`, `dead-code-cleanup`, `doc-sync`, `arch-drift-audit`) in an isolated `$TMPDIR/sf-worktrees/` checkout with hard circuit breakers: max iterations, wall-clock & per-turn timeouts, max diff-lines (including nested untracked files), deterministic `no_progress` stop, and a protected-path tripwire blocking edits to `.github/workflows/` or `tests/holdout/`.
-   - Never auto-merges; `--open-pr` strictly opens a **Draft PR** and only after both deterministic checks and critic pass.
-4. **24 Portable, Harness-Agnostic Skills (`skills/`)**
-   - Standard `SKILL.md` (`name` + `description` frontmatter only, plus `skills/shared/` helpers for `spec-gate`/`grounded-review`), including `to-spec`, `to-tickets`, `tdd`, `cross-model-critic`, `catch-up` (3-depth-level repo onboarding), `quiz-me-before-merge`, `writing-for-agents`, `handoff`, `retro`, `spec-gate`, `grounded-review`, `pr-review-deep`, and `source-verifier`.
+
+| Component | What it does | Where |
+| --- | --- | --- |
+| **Golden-Path Project Starter** | Scaffolds new repos or safely retrofits existing ones (Python, TS/Web, Universal) with SHA-pinned CI, pre-commit, Dependabot cooldown, concise `AGENTS.md`, `Makefile`, optional AgentShield, and holdout E2E tests. | [`bin/setup-project.sh`](bin/setup-project.sh) & [`templates/project-starter/`](templates/project-starter/README.md) |
+| **PR Risk Classifier & Critic** | Classifies diffs into `LOW` / `MEDIUM` / `HIGH` risk, triggers a 4-point mini threat check on high-risk PRs, and runs an adversarial read-only review via an alternate model CLI or API. | [`bin/critic-review.py`](bin/critic-review.py) |
+| **Bounded Fleet Worktree Loop** | Runs recurring maintenance chores (`doc-sync`, `dep-bump-fix`, `dead-code-cleanup`, `regression-test`, `arch-drift-audit`) in an isolated worktree with hard iteration, time, diff-size, and protected-path circuit breakers. Draft PRs only. | [`bin/worktree-loop.py`](bin/worktree-loop.py) & [`templates/fleet-chores/`](templates/fleet-chores/README.md) |
+| **24 Portable Agent Skills** | Harness-agnostic `SKILL.md` workflows (`to-spec`, `to-tickets`, `tdd`, `cross-model-critic`, `catch-up`, `quiz-me-before-merge`, `pr-review-deep`, `retro`, and more) synced into Claude, Gemini, or generic agent directories. | [`skills/`](skills/README.md) |
 
 ## 60-Second Quickstart
 
-### Prerequisites
-- macOS or Linux with `git`, `python3` (3.9+), and `bash`
-- Recommended: [`uv`](https://docs.astral.sh/uv/) (Python), [`gh`](https://cli.github.com/) (GitHub PRs), `pre-commit`, and any CLI coding agent (`claude`, `codex`, `pi`, `agy`)
-
-### Install
+**Prerequisites:** macOS or Linux with `git`, `python3` (3.9+), and `bash` (recommended: [`uv`](https://docs.astral.sh/uv/), [`gh`](https://cli.github.com/), `pre-commit`, and any CLI coding agent such as `claude`, `codex`, `pi`, or `agy`).
 
 ```bash
 git clone https://github.com/GianRomani/solo-software-factory.git
 cd solo-software-factory
-./install.sh
+./install.sh --dry-run   # preview symlinks first
+./install.sh             # links bin/* -> ~/.local/bin and skills/* -> your agent's skills dir
 ```
 
-`install.sh` symlinks `bin/*` into `~/.local/bin` and `skills/*` into your coding agent's skills directory (auto-detecting `~/.claude/skills`, `~/.gemini/config/skills`, or `~/.agents/skills`; override with `--skills-dir <path>`). Preview first with `./install.sh --dry-run`.
+`install.sh` auto-detects `~/.claude/skills`, `~/.gemini/config/skills`, or falls back to `~/.agents/skills` (override with `--skills-dir <path>` or remove everything cleanly with `./install.sh --uninstall`).
 
 ## Day-to-Day Usage
 
-### 1. Start a New Project or Retrofit an Existing Repo
+### 1. Scaffold or Retrofit a Project
+
 ```bash
 # New project (defaults to ~/projects/<name>; override with PROJECTS_ROOT or --dir)
 setup-project.sh --new my-app --stack python --with-agentshield --with-holdout
 
-# Retrofit an existing repo safely (never overwrites existing CI, AGENTS.md, or .notes/)
+# Non-destructive retrofit of an existing repo (never overwrites existing CI, AGENTS.md, or .notes/)
 setup-project.sh --retrofit /path/to/repo --stack python --dry-run
 setup-project.sh --retrofit /path/to/repo --stack python
 ```
 
-### 2. PR Factory Loop (Features & Bug Fixes)
-1. **Upstream intent (>3 files):** Write a 10-line NLSpec (`to-spec` -> `.notes/decisions/`) and optionally slice vertically (`to-tickets`).
-2. **Build in isolation:** Implement via `tdd` and run `make check && make test`.
+### 2. Feature & Bug-Fix Loop
+
+1. **Align intent (>3 files):** Draft a 10-line spec (`to-spec`) and optionally slice vertical tickets (`to-tickets`).
+2. **Build & verify:** Implement with `tdd` and run `make check && make test`.
 3. **Classify risk & run critic:**
    ```bash
    critic-review.py --base main --classify-only
    critic-review.py --base main --avoid-vendor gemini --spec .notes/decisions/<spec>.md
    ```
-4. **Human merge:** Skim `LOW`/`MEDIUM` PRs after green CI + critic; inspect `HIGH`-risk PRs closely and run `quiz-me-before-merge` when architecture or core logic changed.
-5. **Catch up after weeks away:** Run the `catch-up` skill for a progressive 3-level brief (30s status -> 3m architecture & ADRs -> interactive deep dive).
+4. **Review proportionally:** Skim `LOW`/`MEDIUM` PRs after green CI + critic; inspect `HIGH`-risk PRs closely and run `quiz-me-before-merge` when core logic or architecture changes.
+5. **Regain context later:** Run `catch-up` for a 3-level project brief (30s status → 3m architecture & ADRs → deep dive).
 
-### 3. Fleet Maintenance Chores
+### 3. Bounded Fleet Chores
+
 ```bash
-# Dry-run plan (zero git mutations)
+# Preview plan (zero git mutations)
 worktree-loop.py --repo /path/to/repo --chore doc-sync --dry-run
 
-# Run bounded doc-sync chore locally (inspect worktree before committing)
+# Run a bounded chore in an isolated worktree
 worktree-loop.py \
   --repo /path/to/repo \
   --chore doc-sync \
@@ -87,22 +83,19 @@ worktree-loop.py \
 solo-software-factory/
 ├── install.sh                       # 1-command symlink installer (--dry-run, --uninstall)
 ├── bin/                             # Thin, stdlib-only CLI scripts
-│   ├── setup-project.sh             # Golden-Path scaffold & non-destructive retrofit
-│   ├── critic-review.py             # PR risk classifier + cross-model adversarial critic
-│   ├── worktree-loop.py             # Isolated git-worktree runner with circuit breakers
-│   ├── sync-skills.sh               # Idempotent skill symlink synchronizer
-│   └── agentshield-check.sh         # Pinned ecc-agentshield pre-flight config auditor
 ├── templates/
 │   ├── project-starter/             # Python, TS/Web, Universal CI, holdouts, AGENTS.md
 │   └── fleet-chores/                # 5 bounded maintenance chore prompts
-├── skills/                          # 24 portable, harness-agnostic SKILL.md modules (+ shared/ helpers)
+├── skills/                          # 24 portable SKILL.md workflows (+ shared/ helpers)
 ├── tests/                           # Unit, circuit-breaker, scaffold & leak-check tests
 └── docs/
-    └── LIMITATIONS_AND_ROADMAP.md   # Honest limitations & future improvement ideas
+    └── LIMITATIONS_AND_ROADMAP.md   # Honest limitations, GitHub Free notes & future ideas
 ```
 
 ## Limitations & Roadmap
-See [`docs/LIMITATIONS_AND_ROADMAP.md`](docs/LIMITATIONS_AND_ROADMAP.md) for current blind spots (path-only PR risk classification, GitHub Free vs. Pro branch protection trade-offs, companion holdout repos) and planned upgrades.
+
+See [`docs/LIMITATIONS_AND_ROADMAP.md`](docs/LIMITATIONS_AND_ROADMAP.md) for current blind spots (path-only PR risk classification, same-repo vs. companion holdout trade-offs, GitHub Free notes) and planned improvements.
 
 ## License
+
 MIT — see [`LICENSE`](LICENSE).
