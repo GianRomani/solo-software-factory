@@ -13,6 +13,7 @@ protected-path tripwires, invokes an alternate coding CLI in strict read-only mo
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -112,6 +113,7 @@ BACKEND_VENDORS = {
     "claude": "anthropic",
     "codex": "openai",
     "gemini": "gemini",
+    "agy": "gemini",
 }
 
 VENDOR_API_KEYS = {
@@ -413,7 +415,7 @@ def available_backends(avoid_vendor: str | None) -> list[str]:
     search_path = augmented_path()
     found = [
         name
-        for name in ("claude", "codex", "gemini")
+        for name in ("claude", "codex", "gemini", "agy")
         if shutil.which(name, path=search_path)
     ]
     if avoid_vendor:
@@ -494,6 +496,21 @@ def build_cli_command(backend: str, model: str | None) -> list[str]:
             cmd.extend(["--model", model])
         cmd.extend(["-p", ""])
         return cmd
+    if backend == "agy":
+        cmd = [
+            "agy",
+            "--no-server",
+            "--sandbox",
+            "--mode",
+            "plan",
+            "--output-format",
+            "text",
+            "--print-timeout",
+            f"{max(1, TIMEOUT_SECONDS - 5)}s",
+        ]
+        if model:
+            cmd.extend(["--model", model])
+        return cmd
     raise RuntimeError(f"Unsupported CLI backend: {backend}")
 
 
@@ -508,24 +525,52 @@ def sanitized_critic_env(backend: str) -> dict[str, str]:
     return env
 
 
+def is_agy_headless_denial(stdout: str, stderr: str) -> bool:
+    """Detect agy's silent exit-0 permission refusal without false-positives on quoted prose."""
+    out_lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    err_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if out_lines and out_lines[0].startswith("agy: no output produced"):
+        return True
+    return not out_lines and any(
+        line.startswith("agy: no output produced") for line in err_lines
+    )
+
+
 def invoke_cli(backend: str, model: str | None, full_prompt: str) -> str:
     cmd = build_cli_command(backend, model)
+    stdin_payload: str | None = full_prompt
+    if backend == "agy":
+        cmd = [*cmd, "--print", full_prompt]
+        stdin_payload = None
     env = sanitized_critic_env(backend)
     # Run inside an empty scratch directory so even read-only CLIs cannot touch the target repo.
     with tempfile.TemporaryDirectory(prefix="sf-critic-") as scratch:
-        proc = subprocess.run(
-            cmd,
-            cwd=scratch,
-            input=full_prompt,
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=TIMEOUT_SECONDS,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=scratch,
+                input=stdin_payload,
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=TIMEOUT_SECONDS,
+                check=False,
+            )
+        except OSError as exc:
+            hint = (
+                "; try lowering --max-diff-chars." if exc.errno == errno.E2BIG else "."
+            )
+            raise RuntimeError(
+                f"{backend} could not be launched ({exc}){hint}"
+            ) from exc
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         raise RuntimeError(f"{backend} failed (exit {proc.returncode}): {detail}")
+    if backend == "agy" and is_agy_headless_denial(
+        proc.stdout or "", proc.stderr or ""
+    ):
+        detail = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+        raise RuntimeError(f"agy critic refused headless execution: {detail}")
     return proc.stdout.strip()
 
 
@@ -559,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--backend",
         default="auto",
-        choices=["auto", "claude", "codex", "gemini"],
+        choices=["auto", "claude", "codex", "gemini", "agy"],
         help="Read-only critic CLI backend (default: auto)",
     )
     parser.add_argument(
@@ -569,7 +614,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Prefer a different vendor than the builder model for cross-model diversity",
     )
     parser.add_argument(
-        "--model", default=None, help="Optional model override for chosen backend"
+        "--model",
+        default=os.environ.get("CRITIC_MODEL") or None,
+        help="Optional model override for chosen backend (or set CRITIC_MODEL)",
     )
     parser.add_argument(
         "--max-diff-chars",
@@ -687,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if chosen_backend == "auto":
         print(
-            "Error: No read-only critic CLI (claude/codex/gemini) found on PATH.\n"
+            "Error: No read-only critic CLI (claude/codex/gemini/agy) found on PATH.\n"
             f"Deterministic PR Risk Tier: {risk['tier']} ({'; '.join(risk['reasons'])})\n"
             "Fallback: run the `cross-model-critic` skill via a fresh read-only subagent.",
             file=sys.stderr,
