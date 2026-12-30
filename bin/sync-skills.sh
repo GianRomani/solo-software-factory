@@ -65,7 +65,9 @@ for target_dir in "${TARGETS[@]}"; do
   echo "Syncing skills: $SKILLS_SRC -> $target_dir"
 
   for entry in "$SKILLS_SRC"/*; do
-    [ -d "$entry" ] && [ -f "$entry/SKILL.md" ] || continue
+    if [ ! -d "$entry" ] || [ ! -f "$entry/SKILL.md" ]; then
+      continue
+    fi
     name="$(basename "$entry")"
     dest="$target_dir/$name"
 

@@ -101,7 +101,9 @@ fi
 echo "Installing CLI tools into: $BIN_DIR"
 [ "$DRY_RUN" -eq 0 ] && mkdir -p "$BIN_DIR"
 for tool in "$REPO_DIR"/bin/*; do
-  [ -f "$tool" ] && [ -x "$tool" ] || continue
+  if [ ! -f "$tool" ] || [ ! -x "$tool" ]; then
+    continue
+  fi
   name="$(basename "$tool")"
   dest="$BIN_DIR/$name"
   if [ -L "$dest" ]; then

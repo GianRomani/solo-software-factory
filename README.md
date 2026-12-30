@@ -20,13 +20,13 @@ graph LR
 | Component | What it does | Where |
 | --- | --- | --- |
 | **Golden-Path Project Starter** | Scaffolds new repos or safely retrofits existing ones (Python, TS/Web, Universal) with SHA-pinned CI, pre-commit, Dependabot cooldown, concise `AGENTS.md`, committed `docs/adr/` + `docs/ARCHITECTURE.md`, `Makefile`, optional AgentShield, and holdout E2E tests. | [`bin/setup-project.py`](bin/setup-project.py) & [`templates/project-starter/`](templates/project-starter/README.md) |
-| **PR Risk Classifier & Critic** | Classifies diffs into `LOW` / `MEDIUM` / `HIGH` risk, triggers a 4-point mini threat check on high-risk PRs, and runs an adversarial read-only review via an alternate model CLI or API. | [`bin/critic-review.py`](bin/critic-review.py) |
+| **PR Risk Classifier & Critic** | Classifies diffs (including untracked files and renames) into `LOW` / `MEDIUM` / `HIGH` risk, triggers a 4-point mini threat check on high-risk PRs, and runs an adversarial read-only review via an alternate CLI (`claude`, `codex`, `gemini`). | [`bin/critic-review.py`](bin/critic-review.py) |
 | **Bounded Fleet Worktree Loop** | Runs recurring maintenance chores (`doc-sync`, `dep-bump-fix`, `dead-code-cleanup`, `regression-test`, `arch-drift-audit`) in an isolated worktree with hard iteration, time, diff-size, and protected-path circuit breakers. Draft PRs only. | [`bin/worktree-loop.py`](bin/worktree-loop.py) & [`templates/fleet-chores/`](templates/fleet-chores/README.md) |
 | **8 Factory Agent Skills** | Lean, harness-agnostic `SKILL.md` workflows directly used in the factory loop (`to-spec`, `to-tickets`, `tdd`, `cross-model-critic`, `quiz-me-before-merge`, `catch-up`, `retro`, `writing-for-agents`). | [`skills/`](skills/README.md) |
 
 ## 60-Second Quickstart
 
-**Prerequisites:** macOS or Linux with `git`, `python3` (3.9+), and `bash` (recommended: [`uv`](https://docs.astral.sh/uv/), [`gh`](https://cli.github.com/), `pre-commit`, and any CLI coding agent such as `claude`, `codex`, `pi`, or `agy`).
+**Prerequisites:** macOS or Linux with `git`, `python3` (3.9+), and `bash` (recommended: [`uv`](https://docs.astral.sh/uv/), [`gh`](https://cli.github.com/), `pre-commit`, and any CLI coding agent such as `claude`, `codex`, `gemini`, or `agy`).
 
 ```bash
 git clone https://github.com/GianRomani/solo-software-factory.git

@@ -9,7 +9,7 @@ Unchecked AI coding loops suffer from two opposite failure modes: reward hacking
 ## Decision
 Enforce three independent verification layers with human attention proportional to risk:
 1. **Deterministic inner loop:** Fast lint, formatting, strict types, SAST (`Semgrep`), SCA + secret scanning (`Trivy`, `gitleaks`), and unit tests must pass first.
-2. **Independent cross-model critic with deterministic risk tiering:** `critic-review.py` classifies diffs into `LOW` / `MEDIUM` / `HIGH` risk from touched paths and blast radius, enables a 4-point mini threat check on `HIGH`-risk diffs, and invokes an alternate model CLI before human merge. *(Hardening CLI read-only flags, untracked-file diff coverage, and fail-closed truncated-diff rejection is tracked in follow-up PR C.)*
+2. **Independent cross-model critic with deterministic risk tiering:** `critic-review.py` classifies diffs (including untracked files and renames) into `LOW` / `MEDIUM` / `HIGH` risk from touched paths and blast radius, enables a 4-point mini threat check on `HIGH`-risk diffs, invokes an alternate model CLI (`claude` / `codex` / `gemini`) in strict read-only mode inside an empty scratch directory, and refuses to auto-PASS truncated diffs.
 3. **Protected-path & holdout isolation:** `worktree-loop.py` enforces hard iteration, time, diff-size, `no_progress`, and protected-path circuit breakers before keeping a worktree or opening a **Draft PR** (never auto-merge). Optional `holdout-e2e` jobs restore `tests/holdout/` fail-closed from the base branch and run `pytest` isolated (`--noconftest`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, immutable `tests/holdout/pytest.ini`).
 
 ## Consequences
