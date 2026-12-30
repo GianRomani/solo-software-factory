@@ -12,10 +12,15 @@ while [ -L "$SOURCE" ]; do
   [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
-SKILLS_SRC="${SKILLS_SRC:-$(cd "$SCRIPT_DIR/../skills" && pwd)}"
+SKILLS_SRC="${SKILLS_SRC:-$(cd -P "$SCRIPT_DIR/../skills" && pwd)}"
 
 DRY_RUN=0
 TARGETS=()
+
+usage() {
+  echo "Usage: sync-skills.sh [--target <dir>]... [--dry-run]"
+  echo "Defaults to SF_SKILLS_TARGETS (colon-separated) or ~/.agents/skills."
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -24,16 +29,21 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --target)
-      TARGETS+=("${2:-}")
+      if [ $# -lt 2 ] || [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
+        echo "Error: --target requires a non-empty directory." >&2
+        usage >&2
+        exit 1
+      fi
+      TARGETS+=("$2")
       shift 2
       ;;
     -h|--help)
-      echo "Usage: sync-skills.sh [--target <dir>]... [--dry-run]"
-      echo "Defaults to SF_SKILLS_TARGETS (colon-separated) or ~/.agents/skills."
+      usage
       exit 0
       ;;
     *)
       echo "Unknown option: $1" >&2
+      usage >&2
       exit 1
       ;;
   esac
@@ -55,7 +65,7 @@ for target_dir in "${TARGETS[@]}"; do
   echo "Syncing skills: $SKILLS_SRC -> $target_dir"
 
   for entry in "$SKILLS_SRC"/*; do
-    [ -d "$entry" ] || continue
+    [ -d "$entry" ] && [ -f "$entry/SKILL.md" ] || continue
     name="$(basename "$entry")"
     dest="$target_dir/$name"
 
@@ -64,8 +74,15 @@ for target_dir in "${TARGETS[@]}"; do
       if [ "$current" = "$entry" ]; then
         continue
       fi
-      echo "  [update] $name -> $entry"
-      [ "$DRY_RUN" -eq 0 ] && ln -sfn "$entry" "$dest"
+      case "$current" in
+        "$SKILLS_SRC"/*)
+          echo "  [update] $name -> $entry"
+          [ "$DRY_RUN" -eq 0 ] && ln -sfn "$entry" "$dest"
+          ;;
+        *)
+          echo "  [skip]   $dest is a symlink to another location ($current)"
+          ;;
+      esac
     elif [ -e "$dest" ]; then
       echo "  [skip]   $dest exists and is not a symlink (leaving untouched)"
     else

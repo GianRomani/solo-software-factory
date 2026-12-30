@@ -21,5 +21,6 @@ Currently, `classify_pr_risk()` inspects **file paths**, **file count**, and **c
 - **OS-level sandboxing for non-`agy` CLIs:** `git worktree` isolates the working directory, but shares `.git` metadata. For untrusted unattended loops with `claude`, `codex`, or `pi`, pair `worktree-loop.py` with OS/container confinement (e.g., `@anthropic-ai/sandbox-runtime` or Docker Sandboxes).
 - **GitHub-native PR review comments:** Today, critic reviews run pre-PR locally. A future optional add-on is enabling **Gemini Code Assist for GitHub** (free for individual accounts) or a path-filtered GitHub Action running `critic-review.py` only on `HIGH`-risk PRs.
 
-## 4. Solo vs. Team Scale
-This repository intentionally omits enterprise/multi-team machinery (merge queues, org-wide CODEOWNERS matrices, Digital Twin Universes, centralized OTel/Langfuse spend governance). If team-scale presets are added later, they will stay opt-in so the solo default remains easy to understand and delete.
+## 4. Optional Issue-Tracker Integrations & Solo vs. Team Scale
+- **Issue trackers (Future improvement):** Core templates stay tracker-agnostic (GitHub Issues works out of the box). Optional opt-in integrations for **Linear**, **Jira**, or **GitHub Projects** (e.g., Dependabot-to-issue sync and PR auto-linking) are planned as clean add-on modules rather than hardcoded defaults.
+- **Solo vs. Team Scale:** This repository intentionally omits enterprise/multi-team machinery (merge queues, org-wide CODEOWNERS matrices, Digital Twin Universes, centralized OTel/Langfuse spend governance). If team-scale presets are added later, they will stay opt-in so the solo default remains easy to understand and delete.
