@@ -6,7 +6,7 @@ Focused, bounded maintenance prompts executed via `bin/worktree-loop.py` inside 
 - **`dep-bump-fix`** — Fix breaking API or type/test regressions after a dependency upgrade (e.g., Dependabot PR past its 7-day cooldown).
 - **`regression-test`** — Reproduce a bug report or failing trace with a failing-first regression test, then apply the minimal fix.
 - **`dead-code-cleanup`** — Remove verified unused imports, unreachable helpers, or stale config/feature flags without changing behavior.
-- **`doc-sync`** — Reconcile `README.md`, `CLAUDE.md`, and `AGENTS.md` (<100 lines) against actual CLI commands, flags, and public interfaces.
+- **`doc-sync`** — Reconcile `README.md` and `docs/` against actual CLI commands, flags, and public interfaces (reports drift in protected `AGENTS.md`/`CLAUDE.md` without editing them by default).
 - **`arch-drift-audit`** — Compare actual modules, dependencies, and interfaces against `docs/ARCHITECTURE.md`, `docs/adr/`, and `AGENTS.md` invariants.
 
 ## Example Usage

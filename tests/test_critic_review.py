@@ -147,6 +147,15 @@ class CriticReviewTests(unittest.TestCase):
         self.assertEqual(gemini_cmd[gemini_cmd.index("--approval-mode") + 1], "plan")
         self.assertEqual(gemini_cmd[-2:], ["-p", ""])
 
+        agy_cmd = critic_review.build_cli_command("agy", "Claude Sonnet 5.5 (Medium)")
+        self.assertIn("--no-server", agy_cmd)
+        self.assertIn("--sandbox", agy_cmd)
+        self.assertEqual(agy_cmd[agy_cmd.index("--mode") + 1], "plan")
+        self.assertEqual(
+            agy_cmd[agy_cmd.index("--model") + 1], "Claude Sonnet 5.5 (Medium)"
+        )
+        self.assertNotIn("--print", agy_cmd)
+
     def test_parse_verdict_and_prompt_fence_escaping(self) -> None:
         self.assertEqual(critic_review.parse_verdict("VERDICT: PASS\n"), "PASS")
         self.assertEqual(
@@ -405,6 +414,138 @@ class CriticReviewTests(unittest.TestCase):
                     ].split(os.pathsep)
                     self.assertEqual(critic_path[0], str(active_bin))
                     self.assertIn(str(extra_bin), critic_path)
+
+    def test_agy_critic_invoke_refusal_quoting_e2big_and_env_model(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="critic-agy-") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            init_git_repo(repo)
+            (repo / "src").mkdir(exist_ok=True)
+            (repo / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log_file = root / "agy.json"
+            stub = bin_dir / "agy"
+            stub.write_text(
+                f"""#!{sys.executable}
+import json, os, sys
+mode = os.environ.get("AGY_TEST_MODE", "pass")
+Path_log = {str(log_file)!r}
+with open(Path_log, "w", encoding="utf-8") as fh:
+    json.dump({{
+        "argv": sys.argv[1:],
+        "cwd": os.getcwd(),
+        "gh": os.environ.get("GH_TOKEN"),
+        "stdin_isatty": sys.stdin.isatty(),
+    }}, fh)
+if mode == "deny_stdout":
+    print("agy: no output produced — tool denied")
+    sys.exit(0)
+if mode == "deny_stderr":
+    print("agy: no output produced — tool denied", file=sys.stderr)
+    sys.exit(0)
+if mode == "quote":
+    print("VERDICT: PASS\\n\\n## Warnings\\n- Checked 'agy: no output produced' string.")
+    sys.exit(0)
+print("VERDICT: PASS\\n\\n## Blockers\\nNone.")
+""",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+            base_env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "GH_TOKEN": "must-strip",
+                "CRITIC_MODEL": "cross-vendor-model",
+            }
+
+            # 1. Valid PASS quoting "agy: no output produced" must NOT false-positive,
+            #    and CRITIC_MODEL is forwarded + prompt passed via --print in scratch cwd.
+            res_quote = subprocess.run(
+                [
+                    sys.executable,
+                    str(CRITIC_SCRIPT),
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--backend",
+                    "agy",
+                ],
+                capture_output=True,
+                text=True,
+                env={**base_env, "AGY_TEST_MODE": "quote"},
+                check=False,
+            )
+            self.assertEqual(res_quote.returncode, 0, res_quote.stderr)
+            rec = json.loads(log_file.read_text(encoding="utf-8"))
+            self.assertIn("--no-server", rec["argv"])
+            self.assertIn("--print", rec["argv"])
+            self.assertEqual(
+                rec["argv"][rec["argv"].index("--model") + 1], "cross-vendor-model"
+            )
+            self.assertIsNone(rec["gh"])
+            self.assertNotEqual(Path(rec["cwd"]).resolve(), repo.resolve())
+
+            # 2. Anchored headless refusal on stdout OR stderr must exit 1 (runtime error)
+            for mode in ("deny_stdout", "deny_stderr"):
+                res_deny = subprocess.run(
+                    [
+                        sys.executable,
+                        str(CRITIC_SCRIPT),
+                        "--repo",
+                        str(repo),
+                        "--base",
+                        "main",
+                        "--backend",
+                        "agy",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env={**base_env, "AGY_TEST_MODE": mode},
+                    check=False,
+                )
+                self.assertEqual(
+                    res_deny.returncode, 1, f"mode={mode}: {res_deny.stdout}"
+                )
+                self.assertIn("refused headless execution", res_deny.stderr)
+
+            # 3. E2BIG gets max-diff-chars hint; ENOENT does not
+            import errno
+
+            with unittest.mock.patch.object(
+                critic_review.subprocess,
+                "run",
+                side_effect=OSError(errno.E2BIG, "Argument list too long"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx_big:
+                    critic_review.invoke_cli("agy", None, "prompt")
+                self.assertIn("--max-diff-chars", str(ctx_big.exception))
+
+            with unittest.mock.patch.object(
+                critic_review.subprocess,
+                "run",
+                side_effect=FileNotFoundError(errno.ENOENT, "No such file", "agy"),
+            ):
+                with self.assertRaises(RuntimeError) as ctx_missing:
+                    critic_review.invoke_cli("agy", None, "prompt")
+                self.assertNotIn("--max-diff-chars", str(ctx_missing.exception))
+
+            # 4. available_backends prefers non-avoided vendor over agy (gemini)
+            with unittest.mock.patch.object(
+                critic_review.shutil,
+                "which",
+                side_effect=lambda name, path=None: (
+                    f"/bin/{name}" if name in ("claude", "agy") else None
+                ),
+            ):
+                self.assertEqual(
+                    critic_review.available_backends("gemini"), ["claude", "agy"]
+                )
+                self.assertEqual(
+                    critic_review.available_backends("anthropic"), ["agy", "claude"]
+                )
 
 
 if __name__ == "__main__":

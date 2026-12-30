@@ -167,6 +167,21 @@ class WorktreeLoopTests(unittest.TestCase):
         self.assertIn("--approval-mode", argv_g)
         self.assertEqual(argv_g[argv_g.index("--approval-mode") + 1], "auto_edit")
 
+        name_a, argv_a = worktree_loop.detect_agent("agy", None)
+        self.assertEqual(name_a, "agy")
+        self.assertEqual(
+            argv_a,
+            [
+                "agy",
+                "--no-server",
+                "--sandbox",
+                "--mode",
+                "auto",
+                "--output-format",
+                "text",
+            ],
+        )
+
     def test_dry_run_auto_derives_avoid_vendor_and_makes_no_git_mutations(self) -> None:
         rc, receipt, stderr = self.run_loop(
             [
@@ -851,6 +866,144 @@ subprocess.run(["git", "rm", "obsolete.py"], check=True)
             check=True,
         ).stdout
         self.assertNotIn(missing_gh_branch, remote_heads_after)
+
+        # 4. --allow-empty-diff + --open-pr with zero changes cleanly skips PR creation and cleans up worktree
+        rc_empty, receipt_empty, stderr_empty = self.run_loop(
+            [
+                "--prompt",
+                "Audit only",
+                "--branch",
+                "chore/empty-noop-pr",
+                "--agent",
+                "custom",
+                "--agent-cmd",
+                "true",
+                "--check-cmd",
+                "true",
+                "--critic-cmd",
+                "exit 0",
+                "--allow-empty-diff",
+                "--open-pr",
+            ],
+            env=env_ok,
+        )
+        self.assertEqual(rc_empty, 0, stderr_empty)
+        self.assertEqual(receipt_empty["status"], "passed")
+        self.assertEqual(receipt_empty["stop_reason"], "no_changes_needed")
+        self.assertIsNone(receipt_empty["pr_url"])
+        self.assertFalse(receipt_empty["worktree_kept"])
+        self.assertNotIn("chore/empty-noop-pr", self.git_branches())
+
+        # --keep-worktree is still respected on no_changes_needed
+        rc_keep, receipt_keep, stderr_keep = self.run_loop(
+            [
+                "--prompt",
+                "Audit only",
+                "--branch",
+                "chore/empty-noop-keep",
+                "--agent",
+                "custom",
+                "--agent-cmd",
+                "true",
+                "--check-cmd",
+                "true",
+                "--critic-cmd",
+                "exit 0",
+                "--allow-empty-diff",
+                "--open-pr",
+                "--keep-worktree",
+            ],
+            env=env_ok,
+        )
+        self.register_worktree_cleanup(receipt_keep)
+        self.assertEqual(rc_keep, 0, stderr_keep)
+        self.assertTrue(receipt_keep["worktree_kept"])
+
+        # 5. Silent headless permission denial from `agy` (exit 0 + anchored "agy: no output produced")
+        #    is treated as a builder failure instead of a false clean pass; quoting it in a normal
+        #    summary does NOT false-positive.
+        stub_agy_dir = self.root / "stub-agy-bin"
+        stub_agy_dir.mkdir(exist_ok=True)
+        write_exec_script(
+            stub_agy_dir / "agy",
+            """
+import os, sys
+if os.environ.get("AGY_MODE") == "quote":
+    print("Fixed handling of 'agy: no output produced' refusal.")
+    sys.exit(0)
+print("warning: startup notice", file=sys.stderr)
+print("agy: no output produced — a tool required permission")
+sys.exit(0)
+""",
+        )
+        env_agy = {
+            **os.environ,
+            "PATH": f"{stub_agy_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        }
+        rc_denied, receipt_denied, _ = self.run_loop(
+            [
+                "--prompt",
+                "Audit only",
+                "--agent",
+                "agy",
+                "--check-cmd",
+                "true",
+                "--skip-critic",
+                "--allow-empty-diff",
+                "--max-iterations",
+                "2",
+            ],
+            env=env_agy,
+        )
+        self.assertEqual(rc_denied, 2)
+        self.assertEqual(receipt_denied["status"], "stopped")
+        self.assertEqual(receipt_denied["stop_reason"], "no_progress")
+        self.assertEqual(receipt_denied["history"][0]["event"], "agent_failed")
+        self.assertIn(
+            "agy: no output produced", receipt_denied["history"][0]["agent_error"]
+        )
+
+        rc_quote, receipt_quote, stderr_quote = self.run_loop(
+            [
+                "--prompt",
+                "Audit only",
+                "--agent",
+                "agy",
+                "--check-cmd",
+                "true",
+                "--skip-critic",
+                "--allow-empty-diff",
+            ],
+            env={**env_agy, "AGY_MODE": "quote"},
+        )
+        self.assertEqual(rc_quote, 0, stderr_quote)
+        self.assertEqual(receipt_quote["status"], "passed")
+
+        # 6. --critic-model forwards override and --critic-model "" clears inherited CRITIC_MODEL
+        seen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+        def capture_critic_run(argv, cwd, timeout=None, input_text=None, env=None):
+            seen_calls.append((list(argv), dict(env or {})))
+            return subprocess.CompletedProcess(argv, 0, "VERDICT: PASS\n", "")
+
+        with (
+            unittest.mock.patch.dict(os.environ, {"CRITIC_MODEL": "inherited-model"}),
+            unittest.mock.patch.object(
+                worktree_loop, "run_cmd", side_effect=capture_critic_run
+            ),
+        ):
+            worktree_loop.run_critic_gate(
+                None, self.repo, "main", "gemini", 30.0, critic_model="explicit-model"
+            )
+            worktree_loop.run_critic_gate(
+                None, self.repo, "main", "gemini", 30.0, critic_model=""
+            )
+        self.assertIn("--model", seen_calls[0][0])
+        self.assertEqual(
+            seen_calls[0][0][seen_calls[0][0].index("--model") + 1], "explicit-model"
+        )
+        self.assertNotIn("--model", seen_calls[1][0])
+        self.assertNotIn("CRITIC_MODEL", seen_calls[1][1])
 
     def test_critic_feedback_loop_blocks_then_passes(self) -> None:
         fix_agent = write_exec_script(

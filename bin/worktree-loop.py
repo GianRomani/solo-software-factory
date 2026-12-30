@@ -278,7 +278,15 @@ def detect_agent(requested: str, custom_cmd: str | None) -> tuple[str, list[str]
             "",
         ]
     if requested == "agy":
-        return "agy", ["agy", "--sandbox", "--mode", "accept-edits"]
+        return "agy", [
+            "agy",
+            "--no-server",
+            "--sandbox",
+            "--mode",
+            "auto",
+            "--output-format",
+            "text",
+        ]
     raise ValueError(f"Unsupported agent backend: {requested}")
 
 
@@ -535,15 +543,29 @@ def run_check_gate(
     return res.returncode == 0, False, combined
 
 
+def is_agy_headless_denial(stdout: str, stderr: str) -> bool:
+    """Detect agy's silent exit-0 permission refusal without false-positives on quoted prose."""
+    out_lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    err_lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if out_lines and out_lines[0].startswith("agy: no output produced"):
+        return True
+    return not out_lines and any(
+        line.startswith("agy: no output produced") for line in err_lines
+    )
+
+
 def run_critic_gate(
     critic_cmd: str | None,
     worktree: Path,
     base_ref: str,
     avoid_vendor: str | None,
     timeout: float,
+    critic_model: str | None = None,
 ) -> tuple[str, str]:
     """Return (status: 'passed'|'blocked'|'timeout'|'error', output)."""
     critic_env = {**os.environ, "PATH": augmented_path()}
+    if critic_model == "":
+        critic_env.pop("CRITIC_MODEL", None)
     try:
         if critic_cmd:
             res = run_cmd(
@@ -563,6 +585,8 @@ def run_critic_gate(
             ]
             if avoid_vendor:
                 argv.extend(["--avoid-vendor", avoid_vendor])
+            if critic_model:
+                argv.extend(["--model", critic_model])
             res = run_cmd(
                 argv, cwd=worktree, timeout=max(1, int(timeout)), env=critic_env
             )
@@ -801,6 +825,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         choices=["", "gemini", "anthropic", "openai"],
         help="Vendor to avoid in critic-review.py (default: auto-derived from builder agent)",
+    )
+    parser.add_argument(
+        "--critic-model",
+        default=None,
+        help="Optional model override passed to critic-review.py (pass '' to clear CRITIC_MODEL)",
     )
 
     parser.add_argument(
@@ -1092,15 +1121,30 @@ def main(argv: list[str] | None = None) -> int:
                 "diff_lines": diff_lines,
                 "changed_files": len(changed_paths),
             }
-            if agent_res.returncode != 0:
-                err_msg = (agent_res.stderr or agent_res.stdout).strip()
+            silent_headless_denial = agent_name == "agy" and is_agy_headless_denial(
+                agent_res.stdout or "", agent_res.stderr or ""
+            )
+            if agent_res.returncode != 0 or silent_headless_denial:
+                err_msg = "\n".join(
+                    part
+                    for part in (
+                        (agent_res.stderr or "").strip(),
+                        (agent_res.stdout or "").strip(),
+                    )
+                    if part
+                )
                 if err_msg:
                     entry["agent_error"] = err_msg[:300]
+                fail_code = (
+                    "headless_denied"
+                    if silent_headless_denial
+                    else str(agent_res.returncode)
+                )
                 if _record_retry_or_stop(
                     entry,
                     "agent_failed",
-                    f"{state_hash}:agent_failed:{agent_res.returncode}",
-                    f"Builder exited with status {agent_res.returncode}:\n{err_msg}",
+                    f"{state_hash}:agent_failed:{fail_code}",
+                    f"Builder failed ({fail_code}):\n{err_msg}",
                 ):
                     break
                 continue
@@ -1167,6 +1211,7 @@ def main(argv: list[str] | None = None) -> int:
                     base_ref=base_ref,
                     avoid_vendor=avoid_vendor or None,
                     timeout=critic_budget,
+                    critic_model=args.critic_model,
                 )
                 entry["critic_status"] = critic_status
                 if critic_status == "timeout":
@@ -1201,6 +1246,24 @@ def main(argv: list[str] | None = None) -> int:
 
             entry["event"] = "passed"
             receipt["history"].append(entry)
+
+            ahead_res = run_cmd(
+                ["git", "rev-list", "--count", f"{base_sha}..HEAD"], worktree
+            )
+            commits_ahead = (
+                int(ahead_res.stdout.strip())
+                if ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit()
+                else 0
+            )
+            has_repo_changes = (
+                bool(changed_paths) or diff_lines > 0 or commits_ahead > 0
+            )
+
+            if not has_repo_changes and args.allow_empty_diff:
+                _stop("no_changes_needed", status="passed", code=0)
+                delete_branch_on_cleanup = True
+                break
+
             _stop("gates_passed", status="passed", code=0)
             delete_branch_on_cleanup = False
 
@@ -1229,7 +1292,9 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, prev_sigterm)
         receipt["elapsed_seconds"] = round(time.monotonic() - start_time, 2)
         should_keep = args.keep_worktree or (
-            receipt["status"] in {"passed", "pr_failed"} and not receipt.get("pr_url")
+            receipt["status"] in {"passed", "pr_failed"}
+            and receipt.get("stop_reason") != "no_changes_needed"
+            and not receipt.get("pr_url")
         )
         receipt["worktree_kept"] = should_keep
         if not should_keep:
