@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -45,24 +46,27 @@ HIGH_RISK_PATTERNS = (
     (re.compile(r"(^|/)docs/adr/"), "architecture decision record (docs/adr/)"),
     (re.compile(r"(^|/)(migrations?|alembic)/"), "database migration"),
     (
-        re.compile(r"(^|/)(db|database|models|schema)(/|\.(py|ts|tsx|js)$)"),
+        re.compile(
+            r"(^|/)(db|database|models|schema)(/|[^/]*\.(py|ts|tsx|js|sql|go|rs|java|rb)$)"
+            r"|(^|/)[^/]*_(models|schema)\.(py|ts|tsx|js|sql)$"
+        ),
         "data model or persistence layer",
     ),
     (
         re.compile(
-            r"(^|/)(auth|oauth|jwt|rbac|permissions?|security|crypto)(/|[^/]*\.(py|ts|tsx|js)$)"
+            r"(^|/)(auth|oauth|jwt|rbac|permissions?|security|crypto)(/|[^/]*\.(py|ts|tsx|js|go|rs|java|rb|sh|ya?ml)$)"
         ),
         "auth/security boundary",
     ),
     (
         re.compile(
-            r"(^|/)(api|routes?|endpoints?)/|(^|/)(app|routes?|api|server|endpoints?)\.(py|ts|tsx|js)$"
+            r"(^|/)(api|routes?|endpoints?)/|(^|/)(app|routes?|api|server|endpoints?)\.(py|ts|tsx|js|go|rs|java|rb)$"
         ),
         "public API/server surface",
     ),
     (
         re.compile(
-            r"(^|/)(Dockerfile|docker-compose.*\.ya?ml|netlify\.toml|vercel\.json|.*\.tf)$"
+            r"(^|/)(Dockerfile(\.[^/]+)?|(docker-)?compose.*\.ya?ml|netlify\.toml|vercel\.json|.*\.tf)$"
         ),
         "infrastructure/deploy config",
     ),
@@ -221,10 +225,74 @@ def _collect_untracked(repo: Path) -> tuple[list[str], str]:
     return untracked_paths, "\n".join(diff_chunks)
 
 
+def resolve_repo_root(repo: Path) -> Path:
+    res = run_git(["rev-parse", "--show-toplevel"], repo)
+    if res.returncode != 0 or not res.stdout.strip():
+        raise ValueError(f"{repo} is not inside a git repository.")
+    return Path(res.stdout.strip()).resolve()
+
+
+def _merge_base_or_ref(repo: Path, ref: str) -> str:
+    mb = run_git(["merge-base", ref, "HEAD"], repo)
+    if mb.returncode == 0 and mb.stdout.strip():
+        return mb.stdout.strip()
+    return ref
+
+
+def _diff_against_ref(
+    repo: Path,
+    compare_ref: str,
+    label_ref: str,
+    untracked_paths: list[str],
+    untracked_diff: str,
+) -> tuple[str, list[str]]:
+    wt = run_git(["diff", "--no-color", "--no-renames", compare_ref, "--"], repo)
+    wt_names = _git_name_list(["diff", "--name-only", compare_ref], repo)
+    cached_names = _git_name_list(
+        ["diff", "--cached", "--name-only", compare_ref], repo
+    )
+
+    # Only include `--cached` hunks for paths where the index actually differs from the
+    # working tree (catches `MM` index-only edits without duplicating cleanly staged files).
+    wt_vs_index = set(_git_name_list(["diff", "--name-only"], repo))
+    diverged_staged = sorted(set(cached_names) & wt_vs_index)
+    staged_only_diff = ""
+    if diverged_staged:
+        cached = run_git(
+            [
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-renames",
+                compare_ref,
+                "--",
+                *diverged_staged,
+            ],
+            repo,
+        )
+        if cached.stdout.strip():
+            staged_only_diff = (
+                "# --- Staged index diff vs "
+                + label_ref
+                + " (diverged from working tree) ---\n"
+                + cached.stdout.strip()
+            )
+
+    diff_parts = [wt.stdout.strip()]
+    if staged_only_diff:
+        diff_parts.append(staged_only_diff)
+    if untracked_diff.strip():
+        diff_parts.append(untracked_diff.strip())
+    combined_diff = "\n".join(part for part in diff_parts if part)
+    combined_names = sorted(set(wt_names) | set(cached_names) | set(untracked_paths))
+    return combined_diff, combined_names
+
+
 def resolve_diff(
     repo: Path, base: str | None, staged: bool
 ) -> tuple[str, str, list[str]]:
     validate_git_ref(base)
+    repo = resolve_repo_root(repo)
 
     if staged:
         res = run_git(["diff", "--cached", "--no-color", "--no-renames", "--"], repo)
@@ -245,51 +313,17 @@ def resolve_diff(
         check = run_git(["rev-parse", "--verify", "--quiet", ref], repo)
         if check.returncode != 0:
             continue
-        # Combine working-tree diff, staged-index diff (catches `MM` index-only edits!),
-        # and untracked files against `ref`.
-        wt = run_git(["diff", "--no-color", "--no-renames", ref, "--"], repo)
-        wt_names = _git_name_list(["diff", "--name-only", ref], repo)
-        cached = run_git(
-            ["diff", "--cached", "--no-color", "--no-renames", ref, "--"], repo
-        )
-        cached_names = _git_name_list(["diff", "--cached", "--name-only", ref], repo)
-        diff_parts = [wt.stdout.strip()]
-        if cached.stdout.strip() and cached.stdout.strip() != wt.stdout.strip():
-            diff_parts.append(
-                "# --- Staged index diff vs " + ref + " ---\n" + cached.stdout.strip()
-            )
-        if untracked_diff.strip():
-            diff_parts.append(untracked_diff.strip())
-        combined_diff = "\n".join(part for part in diff_parts if part)
-        combined_names = sorted(
-            set(wt_names) | set(cached_names) | set(untracked_paths)
+        compare_ref = _merge_base_or_ref(repo, ref)
+        combined_diff, combined_names = _diff_against_ref(
+            repo, compare_ref, ref, untracked_paths, untracked_diff
         )
         if combined_diff or combined_names:
             return f"diff vs {ref}", combined_diff, combined_names
         if base:
             return f"empty (vs {ref})", "", []
 
-    wt_head = run_git(["diff", "--no-color", "--no-renames", "HEAD", "--"], repo)
-    head_names = _git_name_list(["diff", "--name-only", "HEAD"], repo)
-    cached_head = run_git(
-        ["diff", "--cached", "--no-color", "--no-renames", "HEAD", "--"], repo
-    )
-    cached_head_names = _git_name_list(
-        ["diff", "--cached", "--name-only", "HEAD"], repo
-    )
-    head_parts = [wt_head.stdout.strip()]
-    if (
-        cached_head.stdout.strip()
-        and cached_head.stdout.strip() != wt_head.stdout.strip()
-    ):
-        head_parts.append(
-            "# --- Staged index diff vs HEAD ---\n" + cached_head.stdout.strip()
-        )
-    if untracked_diff.strip():
-        head_parts.append(untracked_diff.strip())
-    combined_head = "\n".join(part for part in head_parts if part)
-    combined_head_names = sorted(
-        set(head_names) | set(cached_head_names) | set(untracked_paths)
+    combined_head, combined_head_names = _diff_against_ref(
+        repo, "HEAD", "HEAD", untracked_paths, untracked_diff
     )
     if combined_head or combined_head_names:
         return "working-tree vs HEAD", combined_head, combined_head_names
@@ -454,7 +488,9 @@ def build_user_prompt(
     return "\n\n".join(parts)
 
 
-def build_cli_command(backend: str, model: str | None) -> list[str]:
+def build_cli_command(
+    backend: str, model: str | None, timeout_seconds: int = TIMEOUT_SECONDS
+) -> list[str]:
     """Return strict read-only / tool-disabled argv for supported critic CLIs."""
     if backend == "claude":
         cmd = [
@@ -506,7 +542,7 @@ def build_cli_command(backend: str, model: str | None) -> list[str]:
             "--output-format",
             "text",
             "--print-timeout",
-            f"{max(1, TIMEOUT_SECONDS - 5)}s",
+            f"{max(1, timeout_seconds - 5)}s",
         ]
         if model:
             cmd.extend(["--model", model])
@@ -536,25 +572,33 @@ def is_agy_headless_denial(stdout: str, stderr: str) -> bool:
     )
 
 
-def invoke_cli(backend: str, model: str | None, full_prompt: str) -> str:
-    cmd = build_cli_command(backend, model)
+def invoke_cli(
+    backend: str,
+    model: str | None,
+    full_prompt: str,
+    timeout_seconds: int = TIMEOUT_SECONDS,
+) -> str:
+    cmd = build_cli_command(backend, model, timeout_seconds=timeout_seconds)
     stdin_payload: str | None = full_prompt
     if backend == "agy":
         cmd = [*cmd, "--print", full_prompt]
         stdin_payload = None
     env = sanitized_critic_env(backend)
-    # Run inside an empty scratch directory so even read-only CLIs cannot touch the target repo.
+    # Run inside an empty scratch directory and dedicated process group so even
+    # read-only CLIs cannot touch the target repo or leak grandchildren on timeout.
     with tempfile.TemporaryDirectory(prefix="sf-critic-") as scratch:
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 cwd=scratch,
-                input=stdin_payload,
-                capture_output=True,
+                stdin=subprocess.PIPE
+                if stdin_payload is not None
+                else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 env=env,
-                timeout=TIMEOUT_SECONDS,
-                check=False,
+                start_new_session=True,
             )
         except OSError as exc:
             hint = (
@@ -563,15 +607,25 @@ def invoke_cli(backend: str, model: str | None, full_prompt: str) -> str:
             raise RuntimeError(
                 f"{backend} could not be launched ({exc}){hint}"
             ) from exc
+        try:
+            stdout, stderr = proc.communicate(
+                input=stdin_payload, timeout=timeout_seconds
+            )
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            if proc.poll() is None:
+                proc.wait()
+            raise
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()
+        detail = (stderr or stdout).strip()
         raise RuntimeError(f"{backend} failed (exit {proc.returncode}): {detail}")
-    if backend == "agy" and is_agy_headless_denial(
-        proc.stdout or "", proc.stderr or ""
-    ):
-        detail = (proc.stdout or "").strip() or (proc.stderr or "").strip()
+    if backend == "agy" and is_agy_headless_denial(stdout or "", stderr or ""):
+        detail = (stdout or "").strip() or (stderr or "").strip()
         raise RuntimeError(f"agy critic refused headless execution: {detail}")
-    return proc.stdout.strip()
+    return stdout.strip()
 
 
 def parse_verdict(report: str) -> str:
@@ -625,6 +679,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Diff size circuit breaker (positive integer; truncated diffs never auto-PASS)",
     )
     parser.add_argument(
+        "--timeout",
+        type=int,
+        default=TIMEOUT_SECONDS,
+        help=f"Critic CLI timeout in seconds (positive integer; default: {TIMEOUT_SECONDS})",
+    )
+    parser.add_argument(
         "--out", default=None, help="Optional path to write the critic report markdown"
     )
     parser.add_argument(
@@ -647,10 +707,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_diff_chars < 1:
         print("Error: --max-diff-chars must be a positive integer.", file=sys.stderr)
         return 1
+    if args.timeout < 1:
+        print("Error: --timeout must be a positive integer.", file=sys.stderr)
+        return 1
 
-    repo = Path(args.repo).resolve()
-    if run_git(["rev-parse", "--is-inside-work-tree"], repo).returncode != 0:
-        print(f"Error: {repo} is not inside a git repository.", file=sys.stderr)
+    try:
+        repo = resolve_repo_root(Path(args.repo).resolve())
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
 
     try:
@@ -707,6 +771,11 @@ def main(argv: list[str] | None = None) -> int:
     chosen_backend = (
         detected[0] if (args.backend == "auto" and detected) else args.backend
     )
+    cross_model = not (
+        avoid is not None
+        and chosen_backend != "auto"
+        and BACKEND_VENDORS.get(chosen_backend) == avoid
+    )
 
     if args.dry_run:
         summary = {
@@ -718,6 +787,7 @@ def main(argv: list[str] | None = None) -> int:
             "avoid_vendor": avoid,
             "detected_backends": detected,
             "selected_backend": chosen_backend if chosen_backend != "auto" else None,
+            "cross_model": cross_model,
             "risk": risk,
         }
         print(json.dumps(summary, indent=2))
@@ -741,6 +811,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    if not cross_model:
+        print(
+            f"Warning: No alternate-vendor critic CLI found (avoiding '{avoid}'); "
+            f"falling back to same-vendor '{chosen_backend}'.",
+            file=sys.stderr,
+        )
+
     system_prompt = (
         CRITIC_SYSTEM_PROMPT + MINI_THREAT_MODEL_ADDENDUM
         if risk["mini_threat_check_enabled"]
@@ -750,7 +827,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         full_prompt = f"{system_prompt}\n\n{user_prompt}"
-        report = invoke_cli(chosen_backend, args.model, full_prompt)
+        report = invoke_cli(
+            chosen_backend, args.model, full_prompt, timeout_seconds=args.timeout
+        )
     except (
         RuntimeError,
         ValueError,
@@ -760,7 +839,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Critic execution error ({chosen_backend}): {exc}", file=sys.stderr)
         return 1
 
-    header = f"<!-- critic-backend: {chosen_backend} | diff: {diff_label} | risk: {risk['tier']} | truncated: {truncated} -->\n"
+    header = (
+        f"<!-- critic-backend: {chosen_backend} | cross_model: {cross_model} "
+        f"| diff: {diff_label} | risk: {risk['tier']} | truncated: {truncated} -->\n"
+    )
     output_text = header + report + "\n"
 
     if args.out:

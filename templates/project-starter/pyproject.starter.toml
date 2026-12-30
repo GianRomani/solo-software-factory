@@ -25,7 +25,7 @@ strict = true
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-addopts = "-q --tb=short --no-header"
+addopts = "-q --tb=short --no-header --ignore=tests/holdout"
 testpaths = ["tests"]
 
 # Supply-chain / slopsquatting guard for newly added packages:

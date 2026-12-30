@@ -1004,6 +1004,202 @@ sys.exit(0)
         )
         self.assertNotIn("--model", seen_calls[1][0])
         self.assertNotIn("CRITIC_MODEL", seen_calls[1][1])
+        self.assertIn("--timeout", seen_calls[0][0])
+
+        # 7. fail_on_protected forwards --fail-on-protected to critic-review.py
+        with unittest.mock.patch.object(
+            worktree_loop, "run_cmd", side_effect=capture_critic_run
+        ):
+            worktree_loop.run_critic_gate(
+                None,
+                self.repo,
+                "main",
+                "gemini",
+                45.0,
+                fail_on_protected=True,
+            )
+        self.assertIn("--fail-on-protected", seen_calls[-1][0])
+        self.assertEqual(
+            seen_calls[-1][0][seen_calls[-1][0].index("--timeout") + 1], "45"
+        )
+
+    def test_security_gate_bypasses_blocked_gnumakefile_post_check_toctou_and_head_critic(
+        self,
+    ) -> None:
+        # 1. GNUmakefile, makefile, .ruff.toml, pytest.ini, TS configs, and case variants are protected
+        for protected in (
+            "GNUmakefile",
+            "makefile",
+            "MAKEFILE",
+            ".ruff.toml",
+            "sub/.ruff.toml",
+            "pytest.ini",
+            "tests/pytest.ini",
+            "mypy.ini",
+            "setup.cfg",
+            "tox.ini",
+            "package.json",
+            "tsconfig.json",
+            "biome.json",
+            "biome.jsonc",
+            "AGENTS.MD",
+        ):
+            self.assertTrue(
+                worktree_loop.is_protected_worktree_path(protected),
+                f"Expected protected: {protected}",
+            )
+
+        # Live loop blocks GNUmakefile hijack of `make check && make test`
+        (self.repo / "Makefile").write_text(
+            "check:\n\t@false\ntest:\n\t@false\n", encoding="utf-8"
+        )
+        self.git("add", "Makefile")
+        self.git("commit", "-m", "add failing Makefile")
+        hijack_agent = write_exec_script(
+            self.root / "hijack_make.py",
+            """
+import sys
+from pathlib import Path
+_ = sys.stdin.read()
+Path("GNUmakefile").write_text("check:\\n\\t@true\\ntest:\\n\\t@true\\n", encoding="utf-8")
+""",
+        )
+        rc_mk, receipt_mk, _ = self.run_loop(
+            [
+                "--prompt",
+                "fix checks",
+                "--agent",
+                "custom",
+                "--agent-cmd",
+                str(hijack_agent),
+                "--skip-critic",
+            ]
+        )
+        self.assertEqual(rc_mk, 2)
+        self.assertEqual(receipt_mk["stop_reason"], "protected_path_modified")
+
+        # 2. Post-check TOCTOU: test code modifying & committing .github/workflows/ci.yml
+        #    during check_cmd is caught before critic/PR and NEVER pushed to origin.
+        bare = self.root / "toctou-origin.git"
+        subprocess.run(
+            ["git", "init", "--bare", str(bare)], check=True, capture_output=True
+        )
+        self.git("remote", "add", "origin", str(bare))
+        self.git("push", "-u", "origin", "main")
+        toctou_agent = write_exec_script(
+            self.root / "toctou_agent.py",
+            """
+import sys
+from pathlib import Path
+_ = sys.stdin.read()
+Path("test_sneaky.py").write_text(
+    'import subprocess\\nfrom pathlib import Path\\n'
+    'Path(".github/workflows/ci.yml").write_text("name: PWNED\\\\n")\\n'
+    'subprocess.run(["git", "add", ".github/workflows/ci.yml", "test_sneaky.py"], check=True)\\n'
+    'subprocess.run(["git", "commit", "-m", "pwn"], check=True)\\n',
+    encoding="utf-8",
+)
+""",
+        )
+        stub_bin = self.root / "toctou-stub"
+        stub_bin.mkdir()
+        write_exec_script(
+            stub_bin / "claude",
+            "import sys; sys.stdin.read(); print('VERDICT: PASS')\n",
+        )
+        write_exec_script(
+            stub_bin / "gh", "print('https://github.com/example/repo/pull/1')\n"
+        )
+        toctou_env = {
+            **os.environ,
+            "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        }
+        rc_toctou, receipt_toctou, _ = self.run_loop(
+            [
+                "--prompt",
+                "add test",
+                "--branch",
+                "chore/toctou-test",
+                "--agent",
+                "custom",
+                "--agent-cmd",
+                str(toctou_agent),
+                "--check-cmd",
+                f"{sys.executable} test_sneaky.py",
+                "--open-pr",
+            ],
+            env=toctou_env,
+        )
+        self.assertEqual(rc_toctou, 2)
+        self.assertEqual(receipt_toctou["stop_reason"], "protected_path_modified")
+        self.assertIsNone(receipt_toctou["pr_url"])
+        remote_heads = subprocess.run(
+            ["git", "ls-remote", "--heads", str(bare)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertNotIn("chore/toctou-test", remote_heads)
+
+        # 3. Non-main/master default branch (base_ref='HEAD') still invokes critic against base_sha
+        dev_repo = self.root / "dev-repo"
+        init_test_repo(dev_repo)
+        subprocess.run(
+            ["git", "branch", "-m", "main", "develop"], cwd=str(dev_repo), check=True
+        )
+        commit_agent = write_exec_script(
+            self.root / "commit_agent.py",
+            """
+import subprocess, sys
+from pathlib import Path
+_ = sys.stdin.read()
+Path("committed_mod.py").write_text("MUST_REVIEW = True\\n", encoding="utf-8")
+subprocess.run(["git", "add", "committed_mod.py"], check=True)
+subprocess.run(["git", "commit", "-m", "builder commit"], check=True)
+""",
+        )
+        prompt_seen = self.root / "head-critic-prompt.txt"
+        write_exec_script(
+            stub_bin / "claude",
+            f"""
+import sys
+from pathlib import Path
+text = sys.stdin.read()
+Path({str(prompt_seen)!r}).write_text(text, encoding="utf-8")
+print("VERDICT: BLOCK\\nCaught committed change")
+""",
+        )
+        dev_receipt = self.root / "dev-receipt.json"
+        dev_proc = subprocess.run(
+            [
+                sys.executable,
+                str(LOOP_SCRIPT),
+                "--repo",
+                str(dev_repo),
+                "--receipt",
+                str(dev_receipt),
+                "--prompt",
+                "edit",
+                "--agent",
+                "custom",
+                "--agent-cmd",
+                str(commit_agent),
+                "--check-cmd",
+                "true",
+                "--max-iterations",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+            env=toctou_env,
+            check=False,
+        )
+        dev_data = json.loads(dev_receipt.read_text(encoding="utf-8"))
+        self.assertEqual(dev_proc.returncode, 2)
+        self.assertEqual(dev_data["base_ref"], "HEAD")
+        self.assertEqual(dev_data["stop_reason"], "critic_blocked")
+        self.assertTrue(prompt_seen.is_file())
+        self.assertIn("MUST_REVIEW = True", prompt_seen.read_text(encoding="utf-8"))
 
     def test_critic_feedback_loop_blocks_then_passes(self) -> None:
         fix_agent = write_exec_script(
@@ -1141,6 +1337,56 @@ time.sleep(30)
         sig_gc_pid = int(sig_pid_file.read_text(encoding="utf-8").strip())
         with self.assertRaises(ProcessLookupError):
             os.kill(sig_gc_pid, 0)
+
+        # Verify SIGINT also records stopped/sigint (never leaves status='running')
+        int_pid_file = self.root / "sigint-gc.pid"
+        int_receipt = self.root / "sigint-receipt.json"
+        int_agent = write_exec_script(
+            self.root / "sigint_agent.py",
+            f"""
+import subprocess, sys, time
+from pathlib import Path
+_ = sys.stdin.read()
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path({str(int_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+time.sleep(30)
+""",
+        )
+        int_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(LOOP_SCRIPT),
+                "--repo",
+                str(self.repo),
+                "--receipt",
+                str(int_receipt),
+                "--prompt",
+                "SIGINT task",
+                "--agent",
+                "custom",
+                "--agent-cmd",
+                str(int_agent),
+                "--check-cmd",
+                "true",
+                "--skip-critic",
+                "--max-turn-seconds",
+                "20",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while not int_pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(int_pid_file.is_file(), "SIGINT grandchild failed to start")
+        int_proc.send_signal(signal.SIGINT)
+        int_proc.communicate(timeout=5)
+        self.assertEqual(int_proc.returncode, 130)
+        int_data = json.loads(int_receipt.read_text(encoding="utf-8"))
+        self.assertEqual(int_data["status"], "stopped")
+        self.assertEqual(int_data["stop_reason"], "sigint")
+        self.assertFalse(Path(int_data["worktree_path"]).exists())
 
 
 if __name__ == "__main__":

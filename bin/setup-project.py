@@ -164,6 +164,9 @@ def append_ci_job(
     ci_overwritten: bool,
     dry_run: bool,
 ) -> None:
+    if ci_path.is_symlink():
+        print(f"[skip] {ci_path} is a symlink (leaving untouched)")
+        return
     job_block = (TEMPLATE_DIR / job_template).read_text(encoding="utf-8").lstrip("\n")
     if ci_overwritten or not ci_path.exists():
         log("append", f"{ci_path} += {job_template}", dry_run)
@@ -186,6 +189,9 @@ def append_ci_job(
 
 def ensure_gitignore(target_dir: Path, *, force: bool, dry_run: bool) -> None:
     gitignore = target_dir / ".gitignore"
+    if gitignore.is_symlink():
+        print(f"[skip] {gitignore} is a symlink (leaving untouched)")
+        return
     if not gitignore.exists() or force:
         render_template(
             "gitignore.tmpl",
@@ -366,9 +372,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    npm_package_name = (
+        re.sub(r"[^a-z0-9._-]+", "-", project_name.lower()).strip(".-") or "app"
+    )
+    architecture_section = (
+        "- Temporary specs & local scratch notes: gitignored `.notes/` (never commit `.notes/` or link it in GitHub PRs/issues)."
+        if args.no_docs
+        else (
+            "- System map: `docs/ARCHITECTURE.md`\n"
+            "- Durable architectural decisions: committed `docs/adr/` (add an ADR when changing core boundaries or invariants).\n"
+            "- Temporary specs & local scratch notes: gitignored `.notes/` (never commit `.notes/` or link it in GitHub PRs/issues)."
+        )
+    )
     replacements = {
         "__PROJECT_NAME__": project_name,
+        "__PACKAGE_NAME__": npm_package_name,
         "__STACK_LABEL__": STACK_LABELS[stack],
+        "__ARCHITECTURE_SECTION__": architecture_section,
     }
 
     ci_path = target_dir / ".github/workflows/ci.yml"
@@ -376,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Preflight: validate existing ci.yml BEFORE creating any files or directories
     # so a rejected --retrofit never leaves partial writes or un-gitignored .notes/.
-    if not ci_overwrite and ci_path.is_file():
+    if not ci_overwrite and not ci_path.is_symlink() and ci_path.is_file():
         try:
             if args.with_agentshield:
                 validate_ci_appendable(ci_path, "agentshield-audit")

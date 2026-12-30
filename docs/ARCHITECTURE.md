@@ -7,7 +7,7 @@
 
 ```mermaid
 graph LR
-    User[Developer / Agent] --> Setup[bin/setup-project]
+    User[Developer / Agent] --> Setup[bin/setup-project.py]
     Setup --> Repo[Standardized Repo: CI + Pre-commit + docs/adr + AGENTS.md]
     User --> Loop[bin/worktree-loop.py]
     Loop --> WT[Isolated git worktree]
