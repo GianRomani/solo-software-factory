@@ -34,7 +34,7 @@ graph LR
 1. **Committed vs. local-only knowledge:**
    - **Committed `docs/adr/` and `docs/ARCHITECTURE.md`:** Durable architectural decisions and system boundaries tracked in Git, audited by `arch-drift-audit`, read by `catch-up`, and flagged `HIGH` risk by `critic-review.py`.
    - **Gitignored `.notes/`:** Ephemeral 10-line feature specs, session scratchpads, and local review logs. Never committed and never linked in GitHub PRs or issues.
-2. **Untrusted agent execution:** Coding agents run inside isolated worktrees with hard circuit breakers and protected-path blocks; critic CLIs are intended to run read-only *(strict CLI read-only flag enforcement & worktree hardening tracked in follow-up PR C)*.
+2. **Untrusted agent execution:** Coding agents run inside isolated worktrees with sanitized environments, hard circuit breakers, and protected-path blocks (including renames); critic CLIs run strictly read-only (`--tools ""` / `--permission-mode plan` / `--sandbox read-only` / `--approval-mode plan`) inside an empty scratch directory and refuse to auto-PASS truncated diffs.
 3. **Zero third-party Python dependencies:** Every script under `bin/` uses Python 3.9+ stdlib only so any component can be modified or deleted in minutes.
 
 ## Architectural Decision Records

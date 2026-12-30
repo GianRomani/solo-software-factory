@@ -27,8 +27,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Shell Syntax Check
-        run: bash -n install.sh bin/sync-skills.sh bin/agentshield-check.sh
+      - name: Shell Syntax & ShellCheck
+        run: |
+          bash -n install.sh bin/sync-skills.sh bin/agentshield-check.sh
+          shellcheck install.sh bin/sync-skills.sh bin/agentshield-check.sh
 
       - name: Ruff Lint & Format Check
         run: |

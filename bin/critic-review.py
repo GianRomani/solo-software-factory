@@ -1,49 +1,35 @@
 #!/usr/bin/env python3
-"""Thin, dependency-free cross-model critic & PR risk classifier CLI (Build to Delete).
+"""Thin, stdlib-only cross-model critic & PR risk classifier CLI (Build to Delete).
 
-Reads a git diff (plus optional 10-line NLSpec/ADR), runs a deterministic PR risk
-classification (LOW / MEDIUM / HIGH) with protected-path tripwires, sends the diff
-to an alternate model CLI or HTTP API in strict read-only adversarial critic mode
+Reads a git diff (including untracked files for working-tree reviews) plus an optional
+spec/ADR, runs a deterministic PR risk classification (LOW / MEDIUM / HIGH) with
+protected-path tripwires, invokes an alternate coding CLI in strict read-only mode
 (auto-enabling a 4-point mini threat-check on HIGH-risk PRs), and exits:
   0 -> PASS (or --dry-run / --classify-only)
-  2 -> BLOCK (unresolved blocker findings)
+  2 -> BLOCK (unresolved blockers, protected-path tripwire, or truncated diff)
   1 -> runtime/configuration error
 """
 
 from __future__ import annotations
 
 import argparse
-import http.client
 import json
 import os
 import re
 import shutil
-import ssl
 import subprocess
 import sys
-import urllib.parse
+import tempfile
 from pathlib import Path
 from typing import Any
 
 DEFAULT_MAX_DIFF_CHARS = 80_000
+MAX_UNTRACKED_FILE_BYTES = 200_000
 TIMEOUT_SECONDS = 180
-
-ALLOWED_API_HOSTS = frozenset(
-    {
-        "api.anthropic.com",
-        "api.openai.com",
-        "generativelanguage.googleapis.com",
-    }
-)
-
-API_ENV_VARS = {
-    "anthropic-api": "ANTHROPIC_API_KEY",
-    "openai-api": "OPENAI_API_KEY",
-    "gemini-api": "GEMINI_API_KEY",
-}
 
 PROTECTED_PATH_PREFIXES = (
     ".github/workflows/",
+    ".github/actions/",
     "tests/holdout/",
 )
 
@@ -51,23 +37,26 @@ PROTECTED_EXACT_FILES = {
     ".pre-commit-config.yaml",
     "AGENTS.md",
     "CLAUDE.md",
+    "conftest.py",
 }
 
 HIGH_RISK_PATTERNS = (
     (re.compile(r"(^|/)docs/adr/"), "architecture decision record (docs/adr/)"),
     (re.compile(r"(^|/)(migrations?|alembic)/"), "database migration"),
     (
-        re.compile(r"(^|/)(db|database|models|schema)\.py$"),
+        re.compile(r"(^|/)(db|database|models|schema)(/|\.(py|ts|tsx|js)$)"),
         "data model or persistence layer",
     ),
     (
         re.compile(
-            r"(^|/)(auth|oauth|jwt|rbac|permissions?|security|crypto)[^/]*\.(py|ts|tsx|js)$"
+            r"(^|/)(auth|oauth|jwt|rbac|permissions?|security|crypto)(/|[^/]*\.(py|ts|tsx|js)$)"
         ),
         "auth/security boundary",
     ),
     (
-        re.compile(r"(^|/)(app|routes?|api|server|endpoints?)\.(py|ts|tsx|js)$"),
+        re.compile(
+            r"(^|/)(api|routes?|endpoints?)/|(^|/)(app|routes?|api|server|endpoints?)\.(py|ts|tsx|js)$"
+        ),
         "public API/server surface",
     ),
     (
@@ -116,23 +105,46 @@ short `## Mini Threat Check` section (max 6 bullets) covering:
 - Trust boundary crossed or modified
 - Attacker-controlled input -> dangerous sink (if any)
 - Auth / authorization / privilege-escalation impact
-- Protected-file integrity (flag any edits to `.github/workflows/`, `tests/holdout/`, or `AGENTS.md`)
+- Protected-file integrity (flag any edits to `.github/workflows/`, `tests/holdout/`, `AGENTS.md`, or `conftest.py`)
 """
 
 BACKEND_VENDORS = {
     "claude": "anthropic",
-    "anthropic-api": "anthropic",
     "codex": "openai",
-    "openai-api": "openai",
     "gemini": "gemini",
-    "gemini-api": "gemini",
-    "pi": "multi",
 }
+
+VENDOR_API_KEYS = {
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "openai": ("OPENAI_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+}
+
+STRIPPED_ENV_KEYS = {
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "LINEAR_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+}
+
+
+def validate_git_ref(value: str | None) -> None:
+    if value is None:
+        return
+    if (
+        not value.strip()
+        or value.startswith("-")
+        or ".." in value
+        or any(c.isspace() for c in value)
+    ):
+        raise ValueError(f"Invalid git ref '{value}'.")
 
 
 def run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", *args],
+        ["git", "-c", "core.quotepath=false", *args],
         cwd=str(cwd),
         capture_output=True,
         text=True,
@@ -140,54 +152,145 @@ def run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _git_name_list(args: list[str], cwd: Path) -> list[str]:
+    res = run_git([*args, "--no-renames", "-z", "--"], cwd)
+    if res.returncode != 0:
+        return []
+    return [p.removeprefix("./") for p in res.stdout.split("\0") if p]
+
+
+def _collect_untracked(repo: Path) -> tuple[list[str], str]:
+    """Collect untracked files via NUL-delimited porcelain status and synthesize diffs."""
+    res = run_git(["status", "--porcelain", "-uall", "-z"], repo)
+    if res.returncode != 0:
+        return [], ""
+
+    repo_resolved = repo.resolve()
+    untracked_paths: list[str] = []
+    diff_chunks: list[str] = []
+    entries = res.stdout.split("\0")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        code = entry[:2]
+        rel = entry[3:].removeprefix("./")
+        if code[0] in {"R", "C"} or code[1] in {"R", "C"}:
+            i += 1
+            continue
+        if code != "??":
+            continue
+
+        untracked_paths.append(rel)
+        p = repo / rel
+        if p.is_symlink():
+            target = os.readlink(p)
+            diff_chunks.append(
+                f"diff --git a/{rel} b/{rel}\nnew file (symlink)\n+++ b/{rel}\n+-> {target}\n"
+            )
+            continue
+        try:
+            resolved = p.resolve()
+            resolved.relative_to(repo_resolved)
+        except (OSError, ValueError):
+            continue
+        if not resolved.is_file():
+            continue
+        size = resolved.stat().st_size
+        if size > MAX_UNTRACKED_FILE_BYTES:
+            diff_chunks.append(
+                f"diff --git a/{rel} b/{rel}\nnew file ({size} bytes; omitted > {MAX_UNTRACKED_FILE_BYTES}B)\n"
+            )
+            continue
+        raw = resolved.read_bytes()
+        if b"\0" in raw:
+            diff_chunks.append(
+                f"diff --git a/{rel} b/{rel}\nBinary file {rel} ({size} bytes) added\n"
+            )
+            continue
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        body = "\n".join(f"+{line}" for line in lines)
+        diff_chunks.append(
+            f"diff --git a/{rel} b/{rel}\nnew file\n--- /dev/null\n+++ b/{rel}\n{body}\n"
+        )
+
+    return untracked_paths, "\n".join(diff_chunks)
+
+
 def resolve_diff(
     repo: Path, base: str | None, staged: bool
 ) -> tuple[str, str, list[str]]:
+    validate_git_ref(base)
+
     if staged:
-        res = run_git(["diff", "--cached", "--no-color"], repo)
-        names = run_git(["diff", "--cached", "--name-only"], repo).stdout.splitlines()
-        return "staged (--cached)", res.stdout, [n.strip() for n in names if n.strip()]
+        res = run_git(["diff", "--cached", "--no-color", "--no-renames", "--"], repo)
+        names = _git_name_list(["diff", "--cached", "--name-only"], repo)
+        return "staged (--cached)", res.stdout, names
 
-    candidates = [base] if base else ["main", "master"]
+    untracked_paths, untracked_diff = _collect_untracked(repo)
+
+    if base:
+        check = run_git(["rev-parse", "--verify", "--quiet", base], repo)
+        if check.returncode != 0:
+            raise ValueError(f"Base git ref not found: '{base}'.")
+        candidates = [base]
+    else:
+        candidates = ["main", "master"]
+
     for ref in candidates:
-        if not ref:
-            continue
         check = run_git(["rev-parse", "--verify", "--quiet", ref], repo)
-        if check.returncode == 0:
-            res = run_git(["diff", "--no-color", f"{ref}...HEAD"], repo)
-            if res.stdout.strip():
-                names = run_git(
-                    ["diff", "--name-only", f"{ref}...HEAD"], repo
-                ).stdout.splitlines()
-                return (
-                    f"{ref}...HEAD",
-                    res.stdout,
-                    [n.strip() for n in names if n.strip()],
-                )
-            wt = run_git(["diff", "--no-color", ref], repo)
-            if wt.stdout.strip():
-                names = run_git(["diff", "--name-only", ref], repo).stdout.splitlines()
-                return (
-                    f"working-tree vs {ref}",
-                    wt.stdout,
-                    [n.strip() for n in names if n.strip()],
-                )
-
-    wt_head = run_git(["diff", "--no-color", "HEAD"], repo)
-    if wt_head.stdout.strip():
-        names = run_git(["diff", "--name-only", "HEAD"], repo).stdout.splitlines()
-        return (
-            "working-tree vs HEAD",
-            wt_head.stdout,
-            [n.strip() for n in names if n.strip()],
+        if check.returncode != 0:
+            continue
+        # Combine working-tree diff, staged-index diff (catches `MM` index-only edits!),
+        # and untracked files against `ref`.
+        wt = run_git(["diff", "--no-color", "--no-renames", ref, "--"], repo)
+        wt_names = _git_name_list(["diff", "--name-only", ref], repo)
+        cached = run_git(
+            ["diff", "--cached", "--no-color", "--no-renames", ref, "--"], repo
         )
+        cached_names = _git_name_list(["diff", "--cached", "--name-only", ref], repo)
+        diff_parts = [wt.stdout.strip()]
+        if cached.stdout.strip() and cached.stdout.strip() != wt.stdout.strip():
+            diff_parts.append(
+                "# --- Staged index diff vs " + ref + " ---\n" + cached.stdout.strip()
+            )
+        if untracked_diff.strip():
+            diff_parts.append(untracked_diff.strip())
+        combined_diff = "\n".join(part for part in diff_parts if part)
+        combined_names = sorted(
+            set(wt_names) | set(cached_names) | set(untracked_paths)
+        )
+        if combined_diff or combined_names:
+            return f"diff vs {ref}", combined_diff, combined_names
+        if base:
+            return f"empty (vs {ref})", "", []
 
-    prev = run_git(["diff", "--no-color", "HEAD~1...HEAD"], repo)
-    if prev.returncode == 0 and prev.stdout.strip():
-        names = run_git(
-            ["diff", "--name-only", "HEAD~1...HEAD"], repo
-        ).stdout.splitlines()
-        return "HEAD~1...HEAD", prev.stdout, [n.strip() for n in names if n.strip()]
+    wt_head = run_git(["diff", "--no-color", "--no-renames", "HEAD", "--"], repo)
+    head_names = _git_name_list(["diff", "--name-only", "HEAD"], repo)
+    cached_head = run_git(
+        ["diff", "--cached", "--no-color", "--no-renames", "HEAD", "--"], repo
+    )
+    cached_head_names = _git_name_list(
+        ["diff", "--cached", "--name-only", "HEAD"], repo
+    )
+    head_parts = [wt_head.stdout.strip()]
+    if (
+        cached_head.stdout.strip()
+        and cached_head.stdout.strip() != wt_head.stdout.strip()
+    ):
+        head_parts.append(
+            "# --- Staged index diff vs HEAD ---\n" + cached_head.stdout.strip()
+        )
+    if untracked_diff.strip():
+        head_parts.append(untracked_diff.strip())
+    combined_head = "\n".join(part for part in head_parts if part)
+    combined_head_names = sorted(
+        set(head_names) | set(cached_head_names) | set(untracked_paths)
+    )
+    if combined_head or combined_head_names:
+        return "working-tree vs HEAD", combined_head, combined_head_names
 
     return "empty", "", []
 
@@ -201,6 +304,13 @@ def count_changed_lines(diff_text: str) -> int:
     )
 
 
+def is_protected_path(rel_path: str) -> bool:
+    norm = rel_path.removeprefix("./")
+    if norm.startswith(PROTECTED_PATH_PREFIXES) or norm in PROTECTED_EXACT_FILES:
+        return True
+    return Path(norm).name == "conftest.py"
+
+
 def classify_pr_risk(changed_files: list[str], changed_lines: int) -> dict[str, Any]:
     """Deterministically classify PR risk into LOW, MEDIUM, or HIGH with exact reasons."""
     protected_hits: list[str] = []
@@ -209,7 +319,7 @@ def classify_pr_risk(changed_files: list[str], changed_lines: int) -> dict[str, 
 
     for rel in changed_files:
         norm = rel.removeprefix("./")
-        if norm.startswith(PROTECTED_PATH_PREFIXES) or norm in PROTECTED_EXACT_FILES:
+        if is_protected_path(norm):
             protected_hits.append(norm)
             high_reasons.append(f"protected path modified: {norm}")
             continue
@@ -274,23 +384,7 @@ def classify_pr_risk(changed_files: list[str], changed_lines: int) -> dict[str, 
 
 
 def available_backends(avoid_vendor: str | None) -> list[str]:
-    order = [
-        "claude",
-        "codex",
-        "pi",
-        "gemini",
-        "anthropic-api",
-        "openai-api",
-        "gemini-api",
-    ]
-    found: list[str] = []
-    for name in order:
-        if name in {"claude", "codex", "pi", "gemini"}:
-            if shutil.which(name):
-                found.append(name)
-        elif name in API_ENV_VARS and os.environ.get(API_ENV_VARS[name]):
-            found.append(name)
-
+    found = [name for name in ("claude", "codex", "gemini") if shutil.which(name)]
     if avoid_vendor:
         preferred = [b for b in found if BACKEND_VENDORS.get(b) != avoid_vendor]
         fallback = [b for b in found if BACKEND_VENDORS.get(b) == avoid_vendor]
@@ -305,177 +399,110 @@ def build_user_prompt(
     truncated: bool,
     risk: dict[str, Any],
 ) -> str:
+    safe_diff = diff_text.replace("```", "` ` `")
     parts: list[str] = [
-        f"## Deterministic PR Risk Assessment\n- Tier: **{risk['tier']}**\n- Changed files: {risk['changed_files_count']} | Changed lines: {risk['changed_lines']}\n- Protected paths touched: {', '.join(risk['protected_paths_touched']) or 'none'}\n- Triggers: {'; '.join(risk['reasons'])}"
+        (
+            f"## Deterministic PR Risk Assessment\n"
+            f"- Tier: **{risk['tier']}**\n"
+            f"- Changed files: {risk['changed_files_count']} | Changed lines: {risk['changed_lines']}\n"
+            f"- Protected paths touched: {', '.join(risk['protected_paths_touched']) or 'none'}\n"
+            f"- Triggers: {'; '.join(risk['reasons'])}"
+        )
     ]
     if spec_text:
-        parts.append("## Upstream Specification (NLSpec / ADR)\n" + spec_text.strip())
+        parts.append("## Upstream Specification / ADR\n" + spec_text.strip())
     else:
         parts.append(
             "## Upstream Specification\n(None provided — audit diff on its own merits.)"
         )
 
     note = " [TRUNCATED AT MAX_DIFF_CHARS]" if truncated else ""
-    parts.append(f"## Git Diff ({diff_label}){note}\n```diff\n{diff_text}\n```")
+    parts.append(f"## Git Diff ({diff_label}){note}\n````diff\n{safe_diff}\n````")
     return "\n\n".join(parts)
 
 
-def invoke_cli(backend: str, model: str | None, full_prompt: str) -> str:
+def build_cli_command(backend: str, model: str | None) -> list[str]:
+    """Return strict read-only / tool-disabled argv for supported critic CLIs."""
     if backend == "claude":
-        cmd = ["claude", "-p", "--output-format", "text"]
+        cmd = [
+            "claude",
+            "-p",
+            "--output-format",
+            "text",
+            "--tools",
+            "",
+            "--permission-mode",
+            "plan",
+        ]
         if model:
             cmd.extend(["--model", model])
-    elif backend == "codex":
-        cmd = ["codex", "exec"]
+        return cmd
+    if backend == "codex":
+        cmd = [
+            "codex",
+            "-a",
+            "never",
+            "exec",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+        ]
         if model:
             cmd.extend(["--model", model])
         cmd.append("-")
-    elif backend == "pi":
-        cmd = ["pi", "-p"]
+        return cmd
+    if backend == "gemini":
+        cmd = [
+            "gemini",
+            "--approval-mode",
+            "plan",
+            "--output-format",
+            "text",
+        ]
         if model:
             cmd.extend(["--model", model])
-    elif backend == "gemini":
-        cmd = ["gemini", "-p", ""]
-        if model:
-            cmd.extend(["--model", model])
-    else:
-        raise RuntimeError(f"Unsupported CLI backend: {backend}")
+        cmd.extend(["-p", ""])
+        return cmd
+    raise RuntimeError(f"Unsupported CLI backend: {backend}")
 
-    proc = subprocess.run(
-        cmd,
-        input=full_prompt,
-        capture_output=True,
-        text=True,
-        timeout=TIMEOUT_SECONDS,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"{backend} failed (exit {proc.returncode}): {proc.stderr.strip()}"
+
+def sanitized_critic_env(backend: str) -> dict[str, str]:
+    keep_vendor = BACKEND_VENDORS.get(backend)
+    blocked = set(STRIPPED_ENV_KEYS)
+    for vendor, keys in VENDOR_API_KEYS.items():
+        if vendor != keep_vendor:
+            blocked.update(keys)
+    return {k: v for k, v in os.environ.items() if k not in blocked}
+
+
+def invoke_cli(backend: str, model: str | None, full_prompt: str) -> str:
+    cmd = build_cli_command(backend, model)
+    env = sanitized_critic_env(backend)
+    # Run inside an empty scratch directory so even read-only CLIs cannot touch the target repo.
+    with tempfile.TemporaryDirectory(prefix="sf-critic-") as scratch:
+        proc = subprocess.run(
+            cmd,
+            cwd=scratch,
+            input=full_prompt,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=TIMEOUT_SECONDS,
+            check=False,
         )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"{backend} failed (exit {proc.returncode}): {detail}")
     return proc.stdout.strip()
 
 
-def https_post_json(
-    host: str, path: str, headers: dict[str, str], payload: dict[str, object]
-) -> dict[str, object]:
-    if host not in ALLOWED_API_HOSTS:
-        raise ValueError(f"Disallowed API host: {host}")
-    if not path.startswith("/"):
-        raise ValueError(f"API path must start with '/': {path}")
-
-    data = json.dumps(payload).encode("utf-8")
-    # Strict HTTPS with default TLS verification and ALLOWED_API_HOSTS allowlist (Python 3.9+).
-    conn = http.client.HTTPSConnection(  # nosemgrep: python.lang.security.audit.httpsconnection-detected.httpsconnection-detected
-        host,
-        timeout=TIMEOUT_SECONDS,
-        context=ssl.create_default_context(),
-    )
-    try:
-        conn.request("POST", path, body=data, headers=headers)
-        resp = conn.getresponse()
-        body = resp.read().decode("utf-8", errors="replace")
-        if resp.status >= 400:
-            raise RuntimeError(
-                f"HTTP {resp.status} from https://{host}{path}: {body[:500]}"
-            )
-        parsed = json.loads(body)
-        if not isinstance(parsed, dict):
-            raise TypeError(
-                f"Unexpected JSON response shape from https://{host}{path}."
-            )
-        return parsed
-    finally:
-        conn.close()
-
-
-def invoke_api(
-    backend: str, model: str | None, system_prompt: str, user_prompt: str
-) -> str:
-    if backend == "anthropic-api":
-        chosen = model or os.environ.get(
-            "CRITIC_ANTHROPIC_MODEL", "claude-sonnet-4-20250514"
-        )
-        resp = https_post_json(
-            "api.anthropic.com",
-            "/v1/messages",
-            headers={
-                "Content-Type": "application/json",
-                "x-api-key": os.environ["ANTHROPIC_API_KEY"],
-                "anthropic-version": "2023-06-01",
-            },
-            payload={
-                "model": chosen,
-                "max_tokens": 2048,
-                "system": system_prompt,
-                "messages": [{"role": "user", "content": user_prompt}],
-            },
-        )
-        blocks = resp.get("content", [])
-        if isinstance(blocks, list):
-            return "\n".join(
-                str(b.get("text", ""))
-                for b in blocks
-                if isinstance(b, dict) and b.get("type") == "text"
-            ).strip()
-        raise RuntimeError("Unexpected Anthropic API response shape.")
-
-    if backend == "openai-api":
-        chosen = model or os.environ.get("CRITIC_OPENAI_MODEL", "o4-mini")
-        resp = https_post_json(
-            "api.openai.com",
-            "/v1/chat/completions",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}",
-            },
-            payload={
-                "model": chosen,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-            },
-        )
-        choices = resp.get("choices", [])
-        if isinstance(choices, list) and choices:
-            msg = choices[0].get("message", {})
-            if isinstance(msg, dict):
-                return str(msg.get("content", "")).strip()
-        raise RuntimeError("Unexpected OpenAI API response shape.")
-
-    if backend == "gemini-api":
-        chosen = model or os.environ.get("CRITIC_GEMINI_MODEL", "gemini-2.5-pro")
-        safe_model = urllib.parse.quote(chosen, safe=".-_")
-        api_key = os.environ["GEMINI_API_KEY"]
-        resp = https_post_json(
-            "generativelanguage.googleapis.com",
-            f"/v1beta/models/{safe_model}:generateContent",
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            },
-            payload={
-                "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-            },
-        )
-        candidates = resp.get("candidates", [])
-        if isinstance(candidates, list) and candidates:
-            parts = candidates[0].get("content", {}).get("parts", [])
-            return "\n".join(
-                str(p.get("text", "")) for p in parts if isinstance(p, dict)
-            ).strip()
-        raise RuntimeError("Unexpected Gemini API response shape.")
-
-    raise RuntimeError(f"Unsupported API backend: {backend}")
-
-
 def parse_verdict(report: str) -> str:
-    first_lines = [line.strip() for line in report.splitlines()[:5] if line.strip()]
-    for line in first_lines:
+    non_empty = [line.strip() for line in report.splitlines() if line.strip()][:15]
+    for line in non_empty:
         match = re.match(
-            r"^(?:\*\*)?VERDICT:\s*(PASS|BLOCK)(?:\*\*)?$", line, re.IGNORECASE
+            r"^(?:#+\s*)?(?:\*\*)?VERDICT:(?:\*\*)?\s*(?:\*\*)?(PASS|BLOCK)(?:\*\*)?(?:[.\-:\s].*)?$",
+            line,
+            re.IGNORECASE,
         )
         if match:
             return match.group(1).upper()
@@ -484,7 +511,7 @@ def parse_verdict(report: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Cross-model adversarial critic & PR risk classifier."
+        description="Cross-model adversarial critic & deterministic PR risk classifier."
     )
     parser.add_argument("--repo", default=".", help="Git repository path (default: .)")
     parser.add_argument(
@@ -494,22 +521,13 @@ def main(argv: list[str] | None = None) -> int:
         "--staged", action="store_true", help="Review staged changes only"
     )
     parser.add_argument(
-        "--spec", default=None, help="Optional path to NLSpec / ADR markdown file"
+        "--spec", default=None, help="Optional path to spec / ADR markdown file"
     )
     parser.add_argument(
         "--backend",
         default="auto",
-        choices=[
-            "auto",
-            "claude",
-            "codex",
-            "pi",
-            "gemini",
-            "anthropic-api",
-            "openai-api",
-            "gemini-api",
-        ],
-        help="Critic backend (default: auto)",
+        choices=["auto", "claude", "codex", "gemini"],
+        help="Read-only critic CLI backend (default: auto)",
     )
     parser.add_argument(
         "--avoid-vendor",
@@ -524,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
         "--max-diff-chars",
         type=int,
         default=DEFAULT_MAX_DIFF_CHARS,
-        help="Diff size circuit breaker",
+        help="Diff size circuit breaker (positive integer; truncated diffs never auto-PASS)",
     )
     parser.add_argument(
         "--out", default=None, help="Optional path to write the critic report markdown"
@@ -546,13 +564,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.max_diff_chars < 1:
+        print("Error: --max-diff-chars must be a positive integer.", file=sys.stderr)
+        return 1
+
     repo = Path(args.repo).resolve()
     if run_git(["rev-parse", "--is-inside-work-tree"], repo).returncode != 0:
         print(f"Error: {repo} is not inside a git repository.", file=sys.stderr)
         return 1
 
-    diff_label, diff_text, changed_files = resolve_diff(repo, args.base, args.staged)
-    if not diff_text.strip():
+    try:
+        diff_label, diff_text, changed_files = resolve_diff(
+            repo, args.base, args.staged
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if not diff_text.strip() and not changed_files:
         if args.classify_only or args.dry_run:
             print(
                 json.dumps(
@@ -612,19 +641,20 @@ def main(argv: list[str] | None = None) -> int:
             "risk": risk,
         }
         print(json.dumps(summary, indent=2))
-        return 2 if (args.fail_on_protected and risk["protected_paths_touched"]) else 0
+        if args.fail_on_protected and risk["protected_paths_touched"]:
+            return 2
+        return 2 if truncated else 0
 
     if args.fail_on_protected and risk["protected_paths_touched"]:
         print(
             f"VERDICT: BLOCK\n\n## Blockers\n- Protected paths modified without explicit approval: "
-            f"{', '.join(risk['protected_paths_touched'])}",
+            f"{', '.join(risk['protected_paths_touched'])}"
         )
         return 2
 
     if chosen_backend == "auto":
         print(
-            "Error: No external critic CLI (claude/codex/pi/gemini) or API key "
-            "(ANTHROPIC_API_KEY/OPENAI_API_KEY/GEMINI_API_KEY) found.\n"
+            "Error: No read-only critic CLI (claude/codex/gemini) found on PATH.\n"
             f"Deterministic PR Risk Tier: {risk['tier']} ({'; '.join(risk['reasons'])})\n"
             "Fallback: run the `cross-model-critic` skill via a fresh read-only subagent.",
             file=sys.stderr,
@@ -639,25 +669,18 @@ def main(argv: list[str] | None = None) -> int:
     user_prompt = build_user_prompt(diff_label, diff_text, spec_text, truncated, risk)
 
     try:
-        if chosen_backend.endswith("-api"):
-            report = invoke_api(chosen_backend, args.model, system_prompt, user_prompt)
-        else:
-            full_prompt = f"{system_prompt}\n\n{user_prompt}"
-            report = invoke_cli(chosen_backend, args.model, full_prompt)
+        full_prompt = f"{system_prompt}\n\n{user_prompt}"
+        report = invoke_cli(chosen_backend, args.model, full_prompt)
     except (
         RuntimeError,
-        TypeError,
         ValueError,
         OSError,
-        KeyError,
         subprocess.TimeoutExpired,
-        json.JSONDecodeError,
-        http.client.HTTPException,
     ) as exc:
         print(f"Critic execution error ({chosen_backend}): {exc}", file=sys.stderr)
         return 1
 
-    header = f"<!-- critic-backend: {chosen_backend} | diff: {diff_label} | risk: {risk['tier']} -->\n"
+    header = f"<!-- critic-backend: {chosen_backend} | diff: {diff_label} | risk: {risk['tier']} | truncated: {truncated} -->\n"
     output_text = header + report + "\n"
 
     if args.out:
@@ -666,13 +689,21 @@ def main(argv: list[str] | None = None) -> int:
         out_path.write_text(output_text, encoding="utf-8")
 
     print(output_text)
-    verdict = parse_verdict(report)
-    if verdict == "BLOCK":
+    if truncated:
+        print(
+            f"Blocked: diff exceeded --max-diff-chars ({args.max_diff_chars}); "
+            "refusing automatic PASS because the critic did not inspect the full diff.",
+            file=sys.stderr,
+        )
         return 2
+
+    verdict = parse_verdict(report)
     if verdict == "PASS":
         return 0
+    if verdict == "BLOCK":
+        return 2
     print(
-        "Warning: Critic output did not begin with 'VERDICT: PASS|BLOCK'.",
+        "Warning: Critic output did not contain 'VERDICT: PASS|BLOCK'.",
         file=sys.stderr,
     )
     return 2

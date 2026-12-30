@@ -18,7 +18,7 @@ Currently, `classify_pr_risk()` inspects **file paths**, **file count**, and **c
   - *Free upgrade for high-stakes private apps (auth/payments):* Use [`templates/project-starter/ci.companion-holdout-job.yml`](../templates/project-starter/ci.companion-holdout-job.yml) to store holdout tests in a separate private companion repo checked out read-only via a Deploy Key ($0 on GitHub Free).
 
 ## 3. Agent Sandboxing & External PR Reviewers
-- **OS-level sandboxing for non-`agy` CLIs:** `git worktree` isolates the working directory, but shares `.git` metadata. For untrusted unattended loops with `claude`, `codex`, or `pi`, pair `worktree-loop.py` with OS/container confinement (e.g., `@anthropic-ai/sandbox-runtime` or Docker Sandboxes).
+- **OS-level sandboxing for non-`agy` CLIs:** `git worktree` isolates the working directory, but shares `.git` metadata. For untrusted unattended loops with `claude`, `codex`, or `gemini`, pair `worktree-loop.py` with OS/container confinement (e.g., `@anthropic-ai/sandbox-runtime` or Docker Sandboxes).
 - **GitHub-native PR review comments:** Today, critic reviews run pre-PR locally. A future optional add-on is enabling **Gemini Code Assist for GitHub** (free for individual accounts) or a path-filtered GitHub Action running `critic-review.py` only on `HIGH`-risk PRs.
 
 ## 4. Optional Issue-Tracker Integrations & Solo vs. Team Scale

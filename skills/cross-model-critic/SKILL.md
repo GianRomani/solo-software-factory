@@ -14,7 +14,7 @@ Run an independent, read-only adversarial pass **after** deterministic CI (`make
 Run `critic-review.py --base main --classify-only` to classify the diff into **LOW / MEDIUM / HIGH** risk:
 - **LOW:** Docs, comments, or small unit tests (`<=150` lines, no sensitive paths) -> deterministic CI + critic `PASS` is sufficient.
 - **MEDIUM:** Normal source logic or dependency updates (`151–400` lines) -> skim PR summary and public interface diff.
-- **HIGH:** Touches protected paths (`.github/workflows/`, `tests/holdout/`, `AGENTS.md`, `CLAUDE.md`, `.pre-commit-config.yaml`), `docs/adr/`, DB/schema/migrations, auth/security, public API routes, infra, or `>400` lines / `>8` files -> automatically enables a 4-point **Mini Threat Check** and recommends **`quiz-me-before-merge`** before human merge.
+- **HIGH:** Touches protected paths (`.github/workflows/`, `.github/actions/`, `tests/holdout/`, `AGENTS.md`, `CLAUDE.md`, `.pre-commit-config.yaml`, `conftest.py`), `docs/adr/`, DB/schema/migrations, auth/security, public API routes, infra, or `>400` lines / `>8` files -> automatically enables a 4-point **Mini Threat Check** and recommends **`quiz-me-before-merge`** before human merge.
 
 ## Path A: External Cross-Model CLI (Preferred)
 Run `critic-review.py` while excluding the builder's own vendor (pass `--avoid-vendor <gemini|anthropic|openai>` matching the model that wrote the code):
@@ -29,7 +29,7 @@ critic-review.py \
 
 - Pass `--fail-on-protected` in automated/Fleet runs to exit `2` immediately if protected governance or holdout files were touched.
 - Exit `0` (`VERDICT: PASS`): Ready for proportional human review and merge.
-- Exit `2` (`VERDICT: BLOCK`): Fix every concrete blocker inside scope, re-run deterministic checks, and re-run the critic.
+- Exit `2` (`VERDICT: BLOCK` or truncated diff): Fix every concrete blocker inside scope, re-run deterministic checks, and re-run the critic.
 
 ## Path B: Fresh Read-Only Subagent Fallback
 If `critic-review.py` reports no alternate CLI (`claude` / `codex` / `gemini`) is installed:
