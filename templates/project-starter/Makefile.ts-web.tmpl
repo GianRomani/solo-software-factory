@@ -14,7 +14,7 @@ check:
 
 test:
 	@if [ -f package.json ] && node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then \
-		npm test -- --silent || npm test; \
+		npm test; \
 	else \
 		echo "No npm test script configured yet."; \
 	fi
@@ -30,5 +30,5 @@ agentshield:
 	@if command -v agentshield-check.sh >/dev/null 2>&1; then \
 		agentshield-check.sh .; \
 	else \
-		npx --yes ecc-agentshield@1.6.0 scan --path . --min-severity high; \
+		npm_config_ignore_scripts=true npx --yes ecc-agentshield@1.6.0 scan --path . --min-severity high; \
 	fi

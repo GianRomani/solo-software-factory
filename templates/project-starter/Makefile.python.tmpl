@@ -27,5 +27,5 @@ agentshield:
 	@if command -v agentshield-check.sh >/dev/null 2>&1; then \
 		agentshield-check.sh .; \
 	else \
-		npx --yes ecc-agentshield@1.6.0 scan --path . --min-severity high; \
+		npm_config_ignore_scripts=true npx --yes ecc-agentshield@1.6.0 scan --path . --min-severity high; \
 	fi

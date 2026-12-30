@@ -1,17 +1,29 @@
-"""Scaffold, template integrity, skill frontmatter, and zero-personal-leak tests."""
+"""Scaffold, template integrity, SHA parity, skill frontmatter, and zero-leak tests."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # Python < 3.11
+    tomllib = None
+
+try:
+    import yaml  # type: ignore[import-not-found]
+except ModuleNotFoundError:
+    yaml = None
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SETUP_SCRIPT = REPO_ROOT / "bin" / "setup-project.sh"
+SETUP_SCRIPT = REPO_ROOT / "bin" / "setup-project.py"
 INSTALL_SCRIPT = REPO_ROOT / "install.sh"
 SYNC_SKILLS_SCRIPT = REPO_ROOT / "bin" / "sync-skills.sh"
 AGENTSHIELD_SCRIPT = REPO_ROOT / "bin" / "agentshield-check.sh"
@@ -37,13 +49,44 @@ FORBIDDEN_SKILL_REFS_RE = re.compile(
 )
 
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
-
 SHA_USES_RE = re.compile(r"uses:\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)@([0-9a-f]{40})\b")
 ANY_USES_RE = re.compile(r"^\s*-?\s*uses:\s+(.+)$")
 LEAK_RE = re.compile(
     r"/Users/[A-Za-z0-9._-]+/|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|GIA-XX",
     re.IGNORECASE,
 )
+
+
+def parse_yaml_file(test: unittest.TestCase, path: Path) -> object:
+    """Parse and validate YAML syntax using PyYAML or built-in Ruby YAML parser."""
+    if yaml is not None:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    if shutil.which("ruby"):
+        res = subprocess.run(
+            [
+                "ruby",
+                "-ryaml",
+                "-rjson",
+                "-e",
+                "puts JSON.generate(YAML.load_file(ARGV[0]))",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        test.assertEqual(res.returncode, 0, f"Invalid YAML in {path}:\n{res.stderr}")
+        return json.loads(res.stdout)
+    test.fail(f"No YAML parser (PyYAML or ruby) available to validate {path}")
+    return None
+
+
+def assert_valid_toml(test: unittest.TestCase, path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        tomllib.loads(text)
+    else:
+        test.assertIn("[project]", text)
 
 
 class SoloFactoryIntegrityTests(unittest.TestCase):
@@ -69,22 +112,43 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
             hits, [], "Personal reference leak(s) found:\n" + "\n".join(hits)
         )
 
-    def test_all_workflow_actions_are_40_char_sha_pinned(self) -> None:
+    def test_all_workflow_actions_are_40_char_sha_pinned_and_in_parity(self) -> None:
+        repo_ci = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        canonical_shas: dict[str, str] = {}
+        for lineno, line in enumerate(
+            repo_ci.read_text(encoding="utf-8").splitlines(), 1
+        ):
+            if ANY_USES_RE.match(line):
+                m = SHA_USES_RE.search(line)
+                self.assertIsNotNone(m, f"Unpinned action in ci.yml:{lineno}")
+                assert m is not None
+                canonical_shas[m.group(1)] = m.group(2)
+
+        self.assertGreater(len(canonical_shas), 0)
+
         wf_files = [
-            *REPO_ROOT.glob(".github/workflows/*.yml"),
-            *REPO_ROOT.glob("templates/project-starter/ci*.yml"),
+            *sorted(REPO_ROOT.glob(".github/workflows/*.yml")),
+            *sorted(REPO_ROOT.glob("templates/project-starter/ci*.yml")),
         ]
-        self.assertGreater(len(wf_files), 0)
         for wf in wf_files:
             for lineno, line in enumerate(
                 wf.read_text(encoding="utf-8").splitlines(), 1
             ):
                 if ANY_USES_RE.match(line):
-                    self.assertRegex(
-                        line,
-                        SHA_USES_RE,
+                    m = SHA_USES_RE.search(line)
+                    self.assertIsNotNone(
+                        m,
                         f"Unpinned GitHub Action at {wf.relative_to(REPO_ROOT)}:{lineno}",
                     )
+                    assert m is not None
+                    action, sha = m.group(1), m.group(2)
+                    if action in canonical_shas:
+                        self.assertEqual(
+                            sha,
+                            canonical_shas[action],
+                            f"Action SHA drift for {action} in {wf.relative_to(REPO_ROOT)}:{lineno} "
+                            f"(expected {canonical_shas[action]} from .github/workflows/ci.yml)",
+                        )
 
     def test_all_skills_have_strict_harness_agnostic_frontmatter(self) -> None:
         skills_dir = REPO_ROOT / "skills"
@@ -94,7 +158,6 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
             EXPECTED_SKILLS,
             "Unexpected skill set under skills/",
         )
-        # No non-skill directories (like skills/shared) should exist under skills/
         subdirs = {p.name for p in skills_dir.iterdir() if p.is_dir()}
         self.assertEqual(subdirs, EXPECTED_SKILLS)
 
@@ -123,6 +186,7 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
         doc_files = [
             REPO_ROOT / "README.md",
             REPO_ROOT / "skills" / "README.md",
+            REPO_ROOT / "templates" / "project-starter" / "README.md",
             *sorted((REPO_ROOT / "docs").rglob("*.md")),
         ]
         self.assertTrue((REPO_ROOT / "docs" / "ARCHITECTURE.md").is_file())
@@ -144,9 +208,30 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
     def test_setup_project_new_and_retrofit_all_stacks(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ssf-test-") as tmp:
             root = Path(tmp)
-            # 1. Dry-run leaves disk clean
+            # 1. Invalid project names rejected
+            for bad_name in ("../escape", "bad name", "foo/bar"):
+                bad = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SETUP_SCRIPT),
+                        "--new",
+                        bad_name,
+                        "--dir",
+                        str(root / "bad"),
+                        "--stack",
+                        "python",
+                        "--no-pre-commit-install",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(bad.returncode, 0, f"Should reject {bad_name!r}")
+
+            # 2. Dry-run leaves disk completely clean
             dry = subprocess.run(
                 [
+                    sys.executable,
                     str(SETUP_SCRIPT),
                     "--new",
                     "dry-app",
@@ -154,6 +239,8 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
                     str(root / "dry-app"),
                     "--stack",
                     "python",
+                    "--with-agentshield",
+                    "--with-holdout",
                     "--dry-run",
                     "--no-pre-commit-install",
                 ],
@@ -164,10 +251,11 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertFalse((root / "dry-app").exists())
 
-            # 2. All 3 stacks scaffold cleanly
+            # 3. All 3 stacks scaffold cleanly with valid YAML, TOML, JSON, and runnable tests
             for stack in ("python", "ts-web", "universal"):
                 target = root / f"app-{stack}"
                 args = [
+                    sys.executable,
                     str(SETUP_SCRIPT),
                     "--new",
                     f"app-{stack}",
@@ -182,27 +270,33 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
                     args.append("--with-holdout")
                 res = subprocess.run(args, capture_output=True, text=True, check=False)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertTrue((target / "AGENTS.md").is_file())
-                self.assertLess(
-                    len(
-                        (target / "AGENTS.md").read_text(encoding="utf-8").splitlines()
-                    ),
-                    100,
-                )
-                self.assertEqual(
-                    json.loads(
-                        (target / ".agents/skills.json").read_text(encoding="utf-8")
-                    ),
-                    {"entries": []},
-                )
+
+                # Core contract, ADRs, Architecture map, and no Linear/unused boilerplate
+                agents_text = (target / "AGENTS.md").read_text(encoding="utf-8")
+                self.assertLess(len(agents_text.splitlines()), 100)
+                self.assertNotIn("TEAM_UUID", agents_text)
+                self.assertFalse((target / ".agents").exists())
+                self.assertTrue((target / "docs/ARCHITECTURE.md").is_file())
+                self.assertTrue((target / "docs/adr/README.md").is_file())
+                self.assertTrue((target / "docs/adr/_template.md").is_file())
+                self.assertTrue((target / ".notes/README.md").is_file())
                 self.assertIn(
                     "default-days: 7",
                     (target / ".github/dependabot.yml").read_text(encoding="utf-8"),
                 )
-                self.assertFalse(
-                    (target / ".github/workflows/dependabot-linear.yml").exists()
-                )
+
+                # Validate generated YAML files and verify appended jobs exist
+                ci_data = parse_yaml_file(self, target / ".github/workflows/ci.yml")
+                self.assertIsInstance(ci_data, dict)
+                assert isinstance(ci_data, dict)
+                self.assertIn("agentshield-audit", ci_data["jobs"])
                 if stack != "ts-web":
+                    self.assertIn("holdout-e2e", ci_data["jobs"])
+                parse_yaml_file(self, target / ".github/dependabot.yml")
+                parse_yaml_file(self, target / ".pre-commit-config.yaml")
+
+                if stack in {"python", "universal"}:
+                    assert_valid_toml(self, target / "pyproject.toml")
                     self.assertTrue((target / "src/app.py").is_file())
                     self.assertTrue((target / "tests/test_smoke.py").is_file())
                     self.assertTrue((target / "tests/holdout/pytest.ini").is_file())
@@ -210,18 +304,45 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
                         (target / "tests/holdout/test_holdout_smoke.py").is_file()
                     )
 
-            # 3. Non-destructive retrofit preserves custom AGENTS.md and appends .notes/ to .gitignore
+                if stack in {"ts-web", "universal"}:
+                    pkg = json.loads(
+                        (target / "package.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(pkg["name"], f"app-{stack}")
+                    json.loads((target / "tsconfig.json").read_text(encoding="utf-8"))
+                    json.loads((target / "biome.json").read_text(encoding="utf-8"))
+                    self.assertTrue((target / "src/index.ts").is_file())
+                    self.assertTrue((target / "tests/smoke.test.mjs").is_file())
+                    if shutil.which("node"):
+                        nt = subprocess.run(
+                            ["node", "--test", "tests/smoke.test.mjs"],
+                            cwd=str(target),
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(nt.returncode, 0, nt.stderr)
+
+            # 4. Non-destructive retrofit preserves custom AGENTS.md, safely appends CI job,
+            #    and is idempotent even when job keys have inline comments
             existing = root / "existing"
-            existing.mkdir()
+            (existing / ".github/workflows").mkdir(parents=True)
             (existing / "AGENTS.md").write_text("# Custom Contract\n", encoding="utf-8")
-            (existing / ".gitignore").write_text("*.log\n", encoding="utf-8")
+            (existing / ".gitignore").write_text("*.log", encoding="utf-8")
+            (existing / ".github/workflows/ci.yml").write_text(
+                "name: Custom\non: [push]\njobs:\n  build: # keep\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - run: |\n          echo agentshield-audit:",
+                encoding="utf-8",
+            )
             ret = subprocess.run(
                 [
+                    sys.executable,
                     str(SETUP_SCRIPT),
                     "--retrofit",
                     str(existing),
                     "--stack",
                     "python",
+                    "--with-agentshield",
                     "--no-pre-commit-install",
                 ],
                 capture_output=True,
@@ -236,6 +357,150 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
             self.assertIn(
                 ".notes/", (existing / ".gitignore").read_text(encoding="utf-8")
             )
+            self.assertTrue((existing / "docs/adr/README.md").is_file())
+            ci_data = parse_yaml_file(self, existing / ".github/workflows/ci.yml")
+            assert isinstance(ci_data, dict)
+            self.assertIn("agentshield-audit", ci_data["jobs"])
+
+            # Re-running with an inline comment on `agentshield-audit:` must skip, not duplicate
+            ci_with_comment = (
+                (existing / ".github/workflows/ci.yml")
+                .read_text(encoding="utf-8")
+                .replace("  agentshield-audit:", "  agentshield-audit: # custom", 1)
+            )
+            (existing / ".github/workflows/ci.yml").write_text(
+                ci_with_comment, encoding="utf-8"
+            )
+            ret2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(SETUP_SCRIPT),
+                    "--retrofit",
+                    str(existing),
+                    "--stack",
+                    "python",
+                    "--with-agentshield",
+                    "--no-pre-commit-install",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ret2.returncode, 0, ret2.stderr)
+            self.assertEqual(
+                (existing / ".github/workflows/ci.yml")
+                .read_text(encoding="utf-8")
+                .count("  agentshield-audit:"),
+                1,
+            )
+
+            # --update-ci overwrites CI without overwriting custom AGENTS.md; --force overwrites AGENTS.md
+            upd = subprocess.run(
+                [
+                    sys.executable,
+                    str(SETUP_SCRIPT),
+                    "--retrofit",
+                    str(existing),
+                    "--stack",
+                    "python",
+                    "--update-ci",
+                    "--no-pre-commit-install",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(upd.returncode, 0, upd.stderr)
+            self.assertIn(
+                "# Custom Contract",
+                (existing / "AGENTS.md").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "Semgrep SAST",
+                (existing / ".github/workflows/ci.yml").read_text(encoding="utf-8"),
+            )
+
+            # 5. Incompatible custom ci.yml is rejected BEFORE creating any files (.notes/, docs/, etc.)
+            for idx, bad_yaml in enumerate(
+                (
+                    "name: Bad\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\nenv:\n  FOO: bar\n",
+                    "name: NoJobs\non: [push]\n",
+                    "name: FourSpace\non: [push]\njobs:\n    build:\n        runs-on: ubuntu-latest\n",
+                )
+            ):
+                bad_ci = root / f"bad-ci-{idx}"
+                (bad_ci / ".github/workflows").mkdir(parents=True)
+                (bad_ci / ".github/workflows/ci.yml").write_text(
+                    bad_yaml, encoding="utf-8"
+                )
+                refuse = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SETUP_SCRIPT),
+                        "--retrofit",
+                        str(bad_ci),
+                        "--stack",
+                        "python",
+                        "--with-agentshield",
+                        "--no-pre-commit-install",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(refuse.returncode, 0)
+                self.assertIn("Cannot safely append", refuse.stderr)
+                self.assertFalse((bad_ci / ".notes").exists())
+                self.assertFalse((bad_ci / "docs").exists())
+                self.assertFalse((bad_ci / ".pre-commit-config.yaml").exists())
+
+            # 6. --with-holdout rejected for ts-web; graceful warning when pre-commit install fails
+            hold_ts = subprocess.run(
+                [
+                    sys.executable,
+                    str(SETUP_SCRIPT),
+                    "--new",
+                    "bad-ts",
+                    "--dir",
+                    str(root / "bad-ts"),
+                    "--stack",
+                    "ts-web",
+                    "--with-holdout",
+                    "--no-pre-commit-install",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(hold_ts.returncode, 0)
+
+            stub_bin = root / "stub-pc"
+            stub_bin.mkdir()
+            stub_pc = stub_bin / "pre-commit"
+            stub_pc.write_text(
+                "#!/bin/sh\necho 'Cowardly refusing hooksPath'\nexit 1\n",
+                encoding="utf-8",
+            )
+            stub_pc.chmod(0o755)
+            pc_env = {**os.environ, "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}"}
+            pc_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(SETUP_SCRIPT),
+                    "--new",
+                    "pc-warn-app",
+                    "--dir",
+                    str(root / "pc-warn-app"),
+                    "--stack",
+                    "python",
+                ],
+                capture_output=True,
+                text=True,
+                env=pc_env,
+                check=False,
+            )
+            self.assertEqual(pc_res.returncode, 0, pc_res.stderr)
+            self.assertIn("Cowardly refusing hooksPath", pc_res.stderr)
 
     def test_install_script_dry_run_and_custom_targets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ssf-inst-") as tmp:
@@ -292,8 +557,8 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(
-                (bin_dir / "setup-project.sh").readlink(),
-                (REPO_ROOT / "bin" / "setup-project.sh").resolve(),
+                (bin_dir / "setup-project.py").readlink(),
+                (REPO_ROOT / "bin" / "setup-project.py").resolve(),
             )
             self.assertEqual(
                 (bin_dir / "worktree-loop.py").readlink(),
@@ -303,7 +568,6 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
                 (skills_dir / "catch-up").readlink(),
                 (REPO_ROOT / "skills" / "catch-up").resolve(),
             )
-            # Foreign symlinks preserved untouched
             self.assertEqual(foreign_bin_link.readlink(), foreign_bin_target)
             self.assertEqual(foreign_skill_link.readlink(), foreign_skill_target)
 
@@ -322,8 +586,8 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(un.returncode, 0, un.stderr)
-            self.assertFalse((bin_dir / "setup-project.sh").exists())
-            self.assertFalse((bin_dir / "setup-project.sh").is_symlink())
+            self.assertFalse((bin_dir / "setup-project.py").exists())
+            self.assertFalse((bin_dir / "setup-project.py").is_symlink())
             self.assertFalse((skills_dir / "catch-up").exists())
             self.assertFalse((skills_dir / "catch-up").is_symlink())
             self.assertEqual(foreign_bin_link.readlink(), foreign_bin_target)
@@ -358,7 +622,6 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
         self.assertEqual(as_help.returncode, 0, as_help.stderr)
         self.assertIn("Usage: agentshield-check.sh", as_help.stdout)
 
-        # Verify agentshield-check.sh forwards leading flags safely with npm_config_ignore_scripts=true
         with tempfile.TemporaryDirectory(prefix="ssf-as-") as tmp:
             stub_bin = Path(tmp)
             stub_npx = stub_bin / "npx"
@@ -379,7 +642,6 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
             self.assertIn("IGNORE=true", fwd.stdout)
             self.assertIn("--path . --min-severity high --format json", fwd.stdout)
 
-            # Explicit --path must not be duplicated
             explicit = subprocess.run(
                 [str(AGENTSHIELD_SCRIPT), "--path", "/tmp/demo"],
                 capture_output=True,
