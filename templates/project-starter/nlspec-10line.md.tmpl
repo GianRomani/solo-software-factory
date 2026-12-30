@@ -1,6 +1,6 @@
-# NLSpec: <short-change-title>
+# Spec: <short-change-title>
 
-**Date:** YYYY-MM-DD | **Issue:** #XX | **Escalation:** Use `spec-gate` instead if touching auth, billing, destructive migrations, or public API contracts.
+**Date:** YYYY-MM-DD | **Issue:** #XX | **Durable architecture change?** Record an ADR in committed `docs/adr/` as well.
 
 ## 1. Goal & Non-Goals
 - **Goal:** <1–2 sentences describing the observable user/system outcome>
@@ -11,7 +11,7 @@
 
 ## 3. Invariants (Must Not Break)
 - <invariant 1 — e.g., backwards compatibility, idempotency, security boundary>
-- <invariant 2 — e.g., latency/token budget, no schema regressions>
+- <invariant 2 — e.g., latency/diff budget, no schema regressions>
 
 ## 4. Executable Definition of Done
 - [ ] `<single deterministic check command — e.g., make check>`

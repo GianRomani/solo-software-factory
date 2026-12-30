@@ -25,12 +25,11 @@ repos:
       - id: typos
         args: ["--force-exclude"]
 
-  # 4. Fast Python Linting & Formatting (Ruff — check before format for idempotency)
+  # 4. Fast Python Linting & Formatting (Ruff — check before format)
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.0
     hooks:
       - id: ruff-check
-        args: ["--fix"]
       - id: ruff-format
 
   # 5. Python Static Typing
@@ -40,24 +39,17 @@ repos:
       - id: mypy
         args: [--ignore-missing-imports]
 
-  # 6. Web Assets Formatting (Prettier — HTML/CSS only; avoid rewriting YAML/Markdown)
-  - repo: https://github.com/pre-commit/mirrors-prettier
-    rev: v4.0.0-alpha.8
-    hooks:
-      - id: prettier
-        types_or: [html, css]
-
-  # 7. Local Biome + Strict TypeScript Check (active when biome.json / tsconfig.json exist)
+  # 6. Local Biome + Strict TypeScript Check (active when dependencies are installed)
   - repo: local
     hooks:
       - id: biome-check
         name: Biome Check
-        entry: bash -c 'if [ -f biome.json ] || [ -f biome.jsonc ]; then npx --no-install biome check --no-errors-on-unmatched "$@"; fi' --
+        entry: bash -c 'if [ -d node_modules/@biomejs ] && { [ -f biome.json ] || [ -f biome.jsonc ]; }; then npx --no-install biome check --no-errors-on-unmatched "$@"; fi' --
         language: system
-        types_or: [javascript, jsx, ts, tsx, json]
+        types_or: [javascript, jsx, ts, tsx, json, css]
       - id: tsc-noemit
         name: TypeScript Strict Typecheck
-        entry: bash -c 'if [ -f tsconfig.json ]; then npx --no-install tsc --noEmit; fi'
+        entry: bash -c 'if [ -d node_modules/typescript ] && [ -f tsconfig.json ]; then npx --no-install tsc --noEmit; fi'
         language: system
         pass_filenames: false
         types_or: [ts, tsx]

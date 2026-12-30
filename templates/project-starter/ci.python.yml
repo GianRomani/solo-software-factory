@@ -20,10 +20,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Lint GitHub Workflows
-        uses: devops-actions/actionlint@ec02b36684b2f574f1d219ad0a43b082e46bf3e4 # v0.1.13
+        uses: devops-actions/actionlint@1127887bc5b38beddaafc906b5f293430ef6d255 # v2.0.1
 
       - name: Set up Python (uv)
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.12"
@@ -38,7 +38,7 @@ jobs:
           elif [ -f "pyproject.toml" ]; then
             uv sync
           elif [ -f "requirements.txt" ]; then
-            uv pip install --system -r requirements.txt
+            uv venv && uv pip install -r requirements.txt
           fi
 
       - name: Run Pytest (Concise Output)
@@ -66,7 +66,7 @@ jobs:
         run: semgrep scan --config p/default --metrics=off --error --sarif-output=semgrep-results.sarif .
 
       - name: Upload Semgrep SARIF
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         if: always() && github.event_name != 'pull_request'
         continue-on-error: true
         with:
@@ -105,7 +105,7 @@ jobs:
           severity: 'CRITICAL,HIGH'
 
       - name: Upload Trivy SARIF
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         if: always() && github.event_name != 'pull_request'
         continue-on-error: true
         with:

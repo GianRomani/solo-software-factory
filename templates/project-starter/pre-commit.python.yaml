@@ -30,7 +30,6 @@ repos:
     rev: v0.17.0
     hooks:
       - id: ruff-check
-        args: ["--fix"]
       - id: ruff-format
 
   # 5. Python Static Typing

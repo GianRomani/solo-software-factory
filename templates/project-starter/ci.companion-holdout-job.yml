@@ -26,13 +26,20 @@
           persist-credentials: false
 
       - name: Set up Python (uv)
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           python-version: "3.12"
 
       - name: Install App Dependencies
-        run: uv sync --frozen
+        run: |
+          if [ -f "uv.lock" ]; then
+            uv sync --frozen
+          elif [ -f "pyproject.toml" ]; then
+            uv sync
+          elif [ -f "requirements.txt" ]; then
+            uv venv && uv pip install -r requirements.txt
+          fi
 
       - name: Run Companion Holdout E2E Tests (Isolated Pytest Harness)
         env:
@@ -40,7 +47,7 @@
         run: |
           test -d .companion-holdout/tests/holdout || { echo "Error: companion holdout suite missing." >&2; exit 1; }
           if [ -f .companion-holdout/tests/holdout/pytest.ini ]; then
-            uv run pytest --noconftest --rootdir=.companion-holdout/tests/holdout -c .companion-holdout/tests/holdout/pytest.ini .companion-holdout/tests/holdout
+            uv run pytest --noconftest --rootdir=.companion-holdout/tests/holdout -c .companion-holdout/tests/holdout/pytest.ini .companion-holdout/tests/holdout -q --tb=short --no-header
           else
             printf '[pytest]\n' > .companion-holdout/tests/holdout/.holdout-pytest.ini
             uv run pytest --noconftest --rootdir=.companion-holdout/tests/holdout -c .companion-holdout/tests/holdout/.holdout-pytest.ini .companion-holdout/tests/holdout -q --tb=short --no-header

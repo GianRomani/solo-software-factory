@@ -19,7 +19,7 @@ graph LR
 
 | Component | What it does | Where |
 | --- | --- | --- |
-| **Golden-Path Project Starter** | Scaffolds new repos or safely retrofits existing ones (Python, TS/Web, Universal) with SHA-pinned CI, pre-commit, Dependabot cooldown, concise `AGENTS.md`, `Makefile`, optional AgentShield, and holdout E2E tests. | [`bin/setup-project.sh`](bin/setup-project.sh) & [`templates/project-starter/`](templates/project-starter/README.md) |
+| **Golden-Path Project Starter** | Scaffolds new repos or safely retrofits existing ones (Python, TS/Web, Universal) with SHA-pinned CI, pre-commit, Dependabot cooldown, concise `AGENTS.md`, committed `docs/adr/` + `docs/ARCHITECTURE.md`, `Makefile`, optional AgentShield, and holdout E2E tests. | [`bin/setup-project.py`](bin/setup-project.py) & [`templates/project-starter/`](templates/project-starter/README.md) |
 | **PR Risk Classifier & Critic** | Classifies diffs into `LOW` / `MEDIUM` / `HIGH` risk, triggers a 4-point mini threat check on high-risk PRs, and runs an adversarial read-only review via an alternate model CLI or API. | [`bin/critic-review.py`](bin/critic-review.py) |
 | **Bounded Fleet Worktree Loop** | Runs recurring maintenance chores (`doc-sync`, `dep-bump-fix`, `dead-code-cleanup`, `regression-test`, `arch-drift-audit`) in an isolated worktree with hard iteration, time, diff-size, and protected-path circuit breakers. Draft PRs only. | [`bin/worktree-loop.py`](bin/worktree-loop.py) & [`templates/fleet-chores/`](templates/fleet-chores/README.md) |
 | **8 Factory Agent Skills** | Lean, harness-agnostic `SKILL.md` workflows directly used in the factory loop (`to-spec`, `to-tickets`, `tdd`, `cross-model-critic`, `quiz-me-before-merge`, `catch-up`, `retro`, `writing-for-agents`). | [`skills/`](skills/README.md) |
@@ -43,11 +43,11 @@ cd solo-software-factory
 
 ```bash
 # New project (defaults to ~/projects/<name>; override with PROJECTS_ROOT or --dir)
-setup-project.sh --new my-app --stack python --with-agentshield --with-holdout
+setup-project.py --new my-app --stack python --with-agentshield --with-holdout
 
-# Non-destructive retrofit of an existing repo (never overwrites existing CI, AGENTS.md, or .notes/)
-setup-project.sh --retrofit /path/to/repo --stack python --dry-run
-setup-project.sh --retrofit /path/to/repo --stack python
+# Non-destructive retrofit of an existing repo (never overwrites existing CI, AGENTS.md, docs/adr, or .notes/)
+setup-project.py --retrofit /path/to/repo --stack python --dry-run
+setup-project.py --retrofit /path/to/repo --stack python
 ```
 
 ### 2. Feature & Bug-Fix Loop

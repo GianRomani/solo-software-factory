@@ -10,7 +10,7 @@ Coding harnesses (Claude Code, Antigravity, Codex, etc.) use incompatible propri
 1. **Harness-agnostic `SKILL.md` contract:** Every skill in `skills/*/SKILL.md` uses strictly `name` and `description` YAML frontmatter, avoids harness-specific tool names or slash commands, and is synced via symlinks (`install.sh` / `sync-skills.sh`) without overwriting foreign user symlinks.
 2. **Committed ADRs vs. local `.notes/`:** Durable architectural decisions belong in committed `docs/adr/`; temporary specs and scratch notes belong in gitignored `.notes/` and must never be linked in GitHub PRs or issues.
 3. **Supply-chain baseline across repo & templates:**
-   - Every GitHub Action `uses:` is pinned to a 40-character commit SHA, enforced by automated tests in `tests/test_setup_project.py`. *(Syncing template SHAs and enforcing exact parity with `.github/workflows/ci.yml` is tracked in follow-up PR B.)*
+   - Every GitHub Action `uses:` is pinned to a 40-character commit SHA, enforced by automated tests in `tests/test_setup_project.py` verifying exact SHA parity between `.github/workflows/ci.yml` and `templates/project-starter/ci.*.yml`.
    - Workflow top-level `permissions:` stay read-only (`contents: read`), scoping `security-events: write` strictly to SARIF upload jobs.
    - Dependabot enforces a 7-day update cooldown (`cooldown: default-days: 7`), paired with `[tool.uv] exclude-newer = "7 days"` for newly added Python packages.
 
