@@ -297,6 +297,10 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
 
                 if stack in {"python", "universal"}:
                     assert_valid_toml(self, target / "pyproject.toml")
+                    self.assertIn(
+                        "--ignore=tests/holdout",
+                        (target / "pyproject.toml").read_text(encoding="utf-8"),
+                    )
                     self.assertTrue((target / "src/app.py").is_file())
                     self.assertTrue((target / "tests/test_smoke.py").is_file())
                     self.assertTrue((target / "tests/holdout/pytest.ini").is_file())
@@ -309,8 +313,13 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
                         (target / "package.json").read_text(encoding="utf-8")
                     )
                     self.assertEqual(pkg["name"], f"app-{stack}")
+                    self.assertIn("@biomejs/biome", pkg.get("devDependencies", {}))
+                    self.assertIn("typescript", pkg.get("devDependencies", {}))
                     json.loads((target / "tsconfig.json").read_text(encoding="utf-8"))
-                    json.loads((target / "biome.json").read_text(encoding="utf-8"))
+                    biome_cfg = json.loads(
+                        (target / "biome.json").read_text(encoding="utf-8")
+                    )
+                    self.assertIn("2.0.0", biome_cfg.get("$schema", ""))
                     self.assertTrue((target / "src/index.ts").is_file())
                     self.assertTrue((target / "tests/smoke.test.mjs").is_file())
                     if shutil.which("node"):
@@ -547,7 +556,7 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
             self.assertEqual(claude_force.returncode, 0, claude_force.stderr)
             self.assertTrue((claude_repo / "AGENTS.md").is_file())
 
-            # --no-docs skips docs/ even when CLAUDE.md is absent (creates AGENTS.md)
+            # --no-docs skips docs/ even when CLAUDE.md is absent (creates AGENTS.md without dangling docs/ links)
             vault_repo = root / "vault-repo"
             vault_repo.mkdir()
             vault_res = subprocess.run(
@@ -567,8 +576,70 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
             )
             self.assertEqual(vault_res.returncode, 0, vault_res.stderr)
             self.assertTrue((vault_repo / "AGENTS.md").is_file())
+            vault_agents = (vault_repo / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertNotIn("docs/ARCHITECTURE.md", vault_agents)
+            self.assertNotIn("docs/adr/", vault_agents)
             self.assertFalse((vault_repo / "docs").exists())
             self.assertTrue((vault_repo / "Makefile").is_file())
+
+            # 8. Symlinked ci.yml and .gitignore are never followed or mutated outside the repo
+            sym_repo = root / "symlink-repo"
+            (sym_repo / ".github/workflows").mkdir(parents=True)
+            ext_ci = root / "external-ci.yml"
+            ext_ci.write_text(
+                "name: Ext\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n",
+                encoding="utf-8",
+            )
+            ext_gi = root / "external-gitignore"
+            ext_gi.write_text("*.log\n", encoding="utf-8")
+            (sym_repo / ".github/workflows/ci.yml").symlink_to(ext_ci)
+            (sym_repo / ".gitignore").symlink_to(ext_gi)
+            for extra_flags in ([], ["--update-ci"]):
+                sym_res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SETUP_SCRIPT),
+                        "--retrofit",
+                        str(sym_repo),
+                        "--stack",
+                        "python",
+                        "--with-agentshield",
+                        "--no-pre-commit-install",
+                        *extra_flags,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(sym_res.returncode, 0, sym_res.stderr)
+                self.assertNotIn(
+                    "agentshield-audit", ext_ci.read_text(encoding="utf-8")
+                )
+                self.assertNotIn(".notes/", ext_gi.read_text(encoding="utf-8"))
+
+            # 9. Uppercase --new project name is normalized to lowercase in package.json
+            upper_target = root / "MyWebApp"
+            upper_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(SETUP_SCRIPT),
+                    "--new",
+                    "MyWebApp",
+                    "--dir",
+                    str(upper_target),
+                    "--stack",
+                    "ts-web",
+                    "--no-pre-commit-install",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(upper_res.returncode, 0, upper_res.stderr)
+            upper_pkg = json.loads(
+                (upper_target / "package.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(upper_pkg["name"], "mywebapp")
 
     def test_install_script_dry_run_and_custom_targets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ssf-inst-") as tmp:

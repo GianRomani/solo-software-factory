@@ -49,12 +49,31 @@ PROTECTED_WORKTREE_PREFIXES = (
 )
 PROTECTED_WORKTREE_FILES = {
     ".pre-commit-config.yaml",
-    "AGENTS.md",
-    "CLAUDE.md",
-    "Makefile",
+    "agents.md",
+    "claude.md",
+    "makefile",
+    "gnumakefile",
     "pyproject.toml",
     "ruff.toml",
+    ".ruff.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "mypy.ini",
+    ".mypy.ini",
+    "setup.cfg",
+    "tox.ini",
+    "package.json",
+    "tsconfig.json",
+    "biome.json",
+    "biome.jsonc",
     "conftest.py",
+}
+PROTECTED_NESTED_FILENAMES = {
+    "conftest.py",
+    "pytest.ini",
+    ".pytest.ini",
+    "ruff.toml",
+    ".ruff.toml",
 }
 
 AGENT_VENDORS = {
@@ -291,10 +310,10 @@ def detect_agent(requested: str, custom_cmd: str | None) -> tuple[str, list[str]
 
 
 def is_protected_worktree_path(rel_path: str) -> bool:
-    norm = rel_path.removeprefix("./")
+    norm = rel_path.removeprefix("./").lower()
     if norm.startswith(PROTECTED_WORKTREE_PREFIXES) or norm in PROTECTED_WORKTREE_FILES:
         return True
-    return Path(norm).name == "conftest.py"
+    return Path(norm).name in PROTECTED_NESTED_FILENAMES
 
 
 def _hash_untracked_file(path: Path) -> tuple[str, int]:
@@ -561,6 +580,7 @@ def run_critic_gate(
     avoid_vendor: str | None,
     timeout: float,
     critic_model: str | None = None,
+    fail_on_protected: bool = False,
 ) -> tuple[str, str]:
     """Return (status: 'passed'|'blocked'|'timeout'|'error', output)."""
     critic_env = {**os.environ, "PATH": augmented_path()}
@@ -582,11 +602,15 @@ def run_critic_gate(
                 str(worktree),
                 "--base",
                 base_ref,
+                "--timeout",
+                str(max(1, int(timeout))),
             ]
             if avoid_vendor:
                 argv.extend(["--avoid-vendor", avoid_vendor])
             if critic_model:
                 argv.extend(["--model", critic_model])
+            if fail_on_protected:
+                argv.append("--fail-on-protected")
             res = run_cmd(
                 argv, cwd=worktree, timeout=max(1, int(timeout)), env=critic_env
             )
@@ -609,6 +633,7 @@ def create_draft_pr(
     changed_paths: list[str],
     allow_protected_paths: bool,
     receipt: dict[str, Any],
+    base_sha: str | None = None,
 ) -> tuple[bool, str]:
     if base_ref == "HEAD":
         return (
@@ -687,9 +712,51 @@ def create_draft_pr(
             if commit_res.returncode != 0:
                 return False, f"git commit failed: {commit_res.stderr.strip()}"
 
-    ahead_res = run_cmd(["git", "rev-list", "--count", f"{base_ref}..HEAD"], worktree)
+    compare_ref = base_sha or base_ref
+    ahead_res = run_cmd(
+        ["git", "rev-list", "--count", f"{compare_ref}..HEAD"], worktree
+    )
     if ahead_res.returncode != 0 or ahead_res.stdout.strip() == "0":
         return False, "No commits ahead of base branch to open a PR."
+
+    # Enforce invariants at the push sink across all commits in compare_ref..HEAD
+    # (catches files committed directly by the builder or check_cmd).
+    committed_res = run_cmd(
+        [
+            "git",
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            compare_ref,
+            "HEAD",
+            "--",
+        ],
+        worktree,
+    )
+    if committed_res.returncode != 0:
+        return (
+            False,
+            f"Failed to verify committed diff before push: {committed_res.stderr.strip()}",
+        )
+    committed_paths = [
+        p.removeprefix("./") for p in committed_res.stdout.split("\0") if p
+    ]
+    if not allow_protected_paths:
+        bad_committed = [p for p in committed_paths if is_protected_worktree_path(p)]
+        if bad_committed:
+            return (
+                False,
+                f"Refusing to push protected committed paths: {', '.join(bad_committed)}",
+            )
+    unexpected_committed = set(committed_paths) - set(changed_paths)
+    if unexpected_committed:
+        return (
+            False,
+            f"Refusing to push unverified committed paths: {', '.join(sorted(unexpected_committed))}",
+        )
 
     push_res = run_cmd(["git", "push", "-u", "origin", branch], worktree, env=pr_env)
     if push_res.returncode != 0:
@@ -1177,6 +1244,33 @@ def main(argv: list[str] | None = None) -> int:
                 break
 
             entry["check_ok"] = check_ok
+
+            # Re-verify worktree invariants AFTER check_cmd (which executes builder-edited code/tests).
+            post_hash, post_diff_lines, post_changed_paths = compute_worktree_state(
+                worktree, base_sha
+            )
+            state_hash = post_hash
+            diff_lines = post_diff_lines
+            changed_paths = post_changed_paths
+            receipt["diff_lines"] = diff_lines
+            entry["state_sha256"] = state_hash
+            entry["diff_lines"] = diff_lines
+            entry["changed_files"] = len(changed_paths)
+
+            post_protected = [p for p in changed_paths if is_protected_worktree_path(p)]
+            if post_protected and not args.allow_protected_paths:
+                entry["protected_paths"] = post_protected
+                entry["event"] = "post_check_protected_path_blocked"
+                receipt["history"].append(entry)
+                _stop("protected_path_modified")
+                break
+
+            if diff_lines > args.max_diff_lines:
+                entry["event"] = "post_check_max_diff_lines_exceeded"
+                receipt["history"].append(entry)
+                _stop("max_diff_lines")
+                break
+
             state_key = f"{state_hash}:{check_ok}"
 
             if not check_ok:
@@ -1208,10 +1302,11 @@ def main(argv: list[str] | None = None) -> int:
                 critic_status, critic_out = run_critic_gate(
                     critic_cmd=args.critic_cmd,
                     worktree=worktree,
-                    base_ref=base_ref,
+                    base_ref=base_sha,
                     avoid_vendor=avoid_vendor or None,
                     timeout=critic_budget,
                     critic_model=args.critic_model,
+                    fail_on_protected=not args.allow_protected_paths,
                 )
                 entry["critic_status"] = critic_status
                 if critic_status == "timeout":
@@ -1276,6 +1371,7 @@ def main(argv: list[str] | None = None) -> int:
                     changed_paths,
                     args.allow_protected_paths,
                     receipt,
+                    base_sha=base_sha,
                 )
                 if pr_ok:
                     receipt["pr_url"] = pr_msg
@@ -1288,6 +1384,10 @@ def main(argv: list[str] | None = None) -> int:
                 if last_failure_kind == "critic_blocked"
                 else "max_iterations"
             )
+    except KeyboardInterrupt:
+        _stop("sigint", status="stopped", code=130)
+    except (RuntimeError, OSError, ValueError) as exc:
+        _stop(f"unhandled_error: {exc}", status="error", code=1)
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
         receipt["elapsed_seconds"] = round(time.monotonic() - start_time, 2)

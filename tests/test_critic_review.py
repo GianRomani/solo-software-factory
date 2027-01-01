@@ -516,7 +516,7 @@ print("VERDICT: PASS\\n\\n## Blockers\\nNone.")
 
             with unittest.mock.patch.object(
                 critic_review.subprocess,
-                "run",
+                "Popen",
                 side_effect=OSError(errno.E2BIG, "Argument list too long"),
             ):
                 with self.assertRaises(RuntimeError) as ctx_big:
@@ -525,7 +525,7 @@ print("VERDICT: PASS\\n\\n## Blockers\\nNone.")
 
             with unittest.mock.patch.object(
                 critic_review.subprocess,
-                "run",
+                "Popen",
                 side_effect=FileNotFoundError(errno.ENOENT, "No such file", "agy"),
             ):
                 with self.assertRaises(RuntimeError) as ctx_missing:
@@ -546,6 +546,205 @@ print("VERDICT: PASS\\n\\n## Blockers\\nNone.")
                 self.assertEqual(
                     critic_review.available_backends("anthropic"), ["agy", "claude"]
                 )
+
+    def test_diff_dedup_merge_base_subdir_timeout_killpg_and_same_vendor_warning(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="critic-deep-") as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            init_git_repo(repo)
+            (repo / "a.py").write_text("x = 0\n", encoding="utf-8")
+            (repo / "b.py").write_text("y = 0\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "add ab"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+
+            # 1. Staged + unstaged coexistence does NOT duplicate staged file or double-count lines
+            (repo / "a.py").write_text(
+                "\n".join(f"x_{i} = {i}" for i in range(100)) + "\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "add", "a.py"], cwd=str(repo), check=True)
+            (repo / "b.py").write_text("y = 2\n", encoding="utf-8")
+            _, diff_dedup, names_dedup = critic_review.resolve_diff(
+                repo, "main", staged=False
+            )
+            self.assertEqual(names_dedup, ["a.py", "b.py"])
+            self.assertEqual(diff_dedup.count("diff --git a/a.py b/a.py"), 1)
+            self.assertLess(critic_review.count_changed_lines(diff_dedup), 120)
+
+            # Reset working tree before testing merge-base & subdirectory resolution
+            subprocess.run(
+                ["git", "reset", "--hard", "HEAD"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+
+            # 2. Subdirectory --repo still resolves toplevel and includes untracked file contents
+            (repo / "sub").mkdir()
+            (repo / "sub" / "new_mod.py").write_text(
+                "SUBDIR_MARKER = 42\n", encoding="utf-8"
+            )
+            _, diff_sub, names_sub = critic_review.resolve_diff(
+                repo / "sub", "main", staged=False
+            )
+            self.assertIn("sub/new_mod.py", names_sub)
+            self.assertIn("SUBDIR_MARKER = 42", diff_sub)
+            (repo / "sub" / "new_mod.py").unlink()
+
+            # 3. Feature branch vs advanced main uses merge-base (no reverse diffs from main)
+            subprocess.run(
+                ["git", "checkout", "-b", "feat/x"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+            (repo / "feat.py").write_text("F = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "feat.py"], cwd=str(repo), check=True)
+            subprocess.run(
+                ["git", "commit", "-m", "feat"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "checkout", "main"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+            (repo / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI v2\n", encoding="utf-8"
+            )
+            subprocess.run(
+                ["git", "add", ".github/workflows/ci.yml"], cwd=str(repo), check=True
+            )
+            subprocess.run(
+                ["git", "commit", "-m", "main ci update"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "checkout", "feat/x"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+            )
+            _, diff_mb, names_mb = critic_review.resolve_diff(
+                repo, "main", staged=False
+            )
+            self.assertEqual(names_mb, ["feat.py"])
+            self.assertNotIn("ci.yml", diff_mb)
+            risk_mb = critic_review.classify_pr_risk(
+                names_mb, critic_review.count_changed_lines(diff_mb)
+            )
+            self.assertEqual(risk_mb["protected_paths_touched"], [])
+            self.assertEqual(risk_mb["tier"], "MEDIUM")
+
+            # 4. Widened HIGH_RISK_PATTERNS catch Dockerfile.*, compose.yml, schema.sql, db_pool.py, auth.go
+            for p in (
+                "Dockerfile.prod",
+                "compose.yml",
+                "schema.sql",
+                "src/db_pool.py",
+                "src/auth.go",
+            ):
+                r = critic_review.classify_pr_risk([p], 5)
+                self.assertEqual(r["tier"], "HIGH", f"Expected HIGH for {p}")
+
+            # 5. Same-vendor fallback emits stderr warning and cross_model: False
+            stub_bin = root / "stub-only-claude"
+            stub_bin.mkdir()
+            (stub_bin / "claude").write_text(
+                f"#!{sys.executable}\nimport sys; sys.stdin.read(); print('VERDICT: PASS')\n",
+                encoding="utf-8",
+            )
+            (stub_bin / "claude").chmod(0o755)
+            minimal_env = {"PATH": f"{stub_bin}{os.pathsep}/usr/bin{os.pathsep}/bin"}
+            dry = subprocess.run(
+                [
+                    sys.executable,
+                    str(CRITIC_SCRIPT),
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--backend",
+                    "claude",
+                    "--avoid-vendor",
+                    "anthropic",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                env=minimal_env,
+                check=False,
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertFalse(json.loads(dry.stdout)["cross_model"])
+
+            live = subprocess.run(
+                [
+                    sys.executable,
+                    str(CRITIC_SCRIPT),
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--backend",
+                    "claude",
+                    "--avoid-vendor",
+                    "anthropic",
+                ],
+                capture_output=True,
+                text=True,
+                env=minimal_env,
+                check=False,
+            )
+            self.assertEqual(live.returncode, 0, live.stderr)
+            self.assertIn("cross_model: False", live.stdout)
+            self.assertIn("falling back to same-vendor", live.stderr)
+
+            # 6. --timeout kills CLI grandchild process group cleanly
+            gc_pid_file = root / "critic-gc.pid"
+            (stub_bin / "claude").write_text(
+                f"#!{sys.executable}\n"
+                "import subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "sys.stdin.read()\n"
+                "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"Path({str(gc_pid_file)!r}).write_text(str(c.pid), encoding='utf-8')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            timed = subprocess.run(
+                [
+                    sys.executable,
+                    str(CRITIC_SCRIPT),
+                    "--repo",
+                    str(repo),
+                    "--base",
+                    "main",
+                    "--backend",
+                    "claude",
+                    "--timeout",
+                    "1",
+                ],
+                capture_output=True,
+                text=True,
+                env=minimal_env,
+                check=False,
+            )
+            self.assertEqual(timed.returncode, 1)
+            gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gc_pid, 0)
 
 
 if __name__ == "__main__":
