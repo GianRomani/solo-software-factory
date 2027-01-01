@@ -185,9 +185,12 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
     def test_local_markdown_links_resolve(self) -> None:
         doc_files = [
             REPO_ROOT / "README.md",
+            REPO_ROOT / "AGENTS.md",
             REPO_ROOT / "skills" / "README.md",
             REPO_ROOT / "templates" / "project-starter" / "README.md",
             *sorted((REPO_ROOT / "docs").rglob("*.md")),
+            *sorted((REPO_ROOT / "skills").glob("*/SKILL.md")),
+            *sorted((REPO_ROOT / "templates" / "fleet-chores").glob("*.md")),
         ]
         self.assertTrue((REPO_ROOT / "docs" / "ARCHITECTURE.md").is_file())
         self.assertTrue((REPO_ROOT / "docs" / "adr" / "README.md").is_file())
@@ -790,6 +793,80 @@ class SoloFactoryIntegrityTests(unittest.TestCase):
             )
             self.assertEqual(explicit.returncode, 0, explicit.stderr)
             self.assertEqual(explicit.stdout.count("--path"), 1, explicit.stdout)
+
+    def test_cross_component_seam_contracts(self) -> None:
+        # 1. Fleet chore prompts must not instruct editing protected governance files
+        #    without explicitly acknowledging --allow-protected-paths.
+        chores_dir = REPO_ROOT / "templates" / "fleet-chores"
+        for chore_md in sorted(chores_dir.glob("*.md")):
+            if chore_md.name == "README.md":
+                continue
+            text = chore_md.read_text(encoding="utf-8")
+            # Look for imperative instructions to edit/update/modify AGENTS.md or CLAUDE.md
+            for line in text.splitlines():
+                lower = line.lower()
+                if (
+                    ("agents.md" in lower or "claude.md" in lower)
+                    and any(
+                        verb in lower
+                        for verb in (
+                            "fix ",
+                            "edit ",
+                            "update ",
+                            "modify ",
+                            "reconcile ",
+                        )
+                    )
+                    and "not" not in lower
+                    and "--allow-protected-paths" not in lower
+                ):
+                    self.fail(
+                        f"Chore {chore_md.name} appears to instruct editing protected "
+                        f"governance files without guarding --allow-protected-paths: {line.strip()}"
+                    )
+
+        # 2. Python starter pyproject.toml must declare every tool invoked by Makefile.python.tmpl
+        pyproject_text = (
+            REPO_ROOT / "templates" / "project-starter" / "pyproject.starter.toml"
+        ).read_text(encoding="utf-8")
+        for tool in ("ruff", "mypy", "pytest"):
+            self.assertIn(
+                tool,
+                pyproject_text,
+                f"pyproject.starter.toml missing dev tool '{tool}' expected by Makefile.python.tmpl",
+            )
+
+        # 3. Every docs/ path referenced inside a generated AGENTS.md must exist on disk
+        doc_ref_re = re.compile(r"`(docs/[A-Za-z0-9._/-]+)`")
+        with tempfile.TemporaryDirectory(prefix="ssf-seam-") as tmp:
+            root = Path(tmp)
+            for stack in ("python", "ts-web", "universal"):
+                target = root / f"seam-{stack}"
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SETUP_SCRIPT),
+                        "--new",
+                        f"seam-{stack}",
+                        "--dir",
+                        str(target),
+                        "--stack",
+                        stack,
+                        "--no-pre-commit-install",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                agents_text = (target / "AGENTS.md").read_text(encoding="utf-8")
+                refs = doc_ref_re.findall(agents_text)
+                self.assertGreater(len(refs), 0)
+                for ref in refs:
+                    self.assertTrue(
+                        (target / ref).exists(),
+                        f"Generated AGENTS.md ({stack}) points to missing path: {ref}",
+                    )
 
 
 if __name__ == "__main__":

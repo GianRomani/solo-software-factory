@@ -10,10 +10,10 @@
 - **Inputs / Outputs / Seams:** <types, CLI flags, API payloads, or files forming the public boundary>
 
 ## 3. Invariants (Must Not Break)
-- <invariant 1 — e.g., backwards compatibility, idempotency, security boundary>
-- <invariant 2 — e.g., latency/diff budget, no schema regressions>
+- <invariant 1 — enforce security/isolation properties at the final sink (write/exec/push), not only early checks>
+- <sibling callers — list all sibling functions, scripts, or stacks sharing this primitive>
 
 ## 4. Executable Definition of Done
 - [ ] `<single deterministic check command — e.g., make check>`
-- [ ] `<focused test command covering the new seam — e.g., uv run pytest tests/test_x.py -q --tb=short>`
+- [ ] `<focused test covering public seam + at least one non-default topology (subdir/symlink/diverged branch/alt stack)>`
 - [ ] Cross-model critic pass (`make critic`) returns `PASS` with zero unresolved blockers
