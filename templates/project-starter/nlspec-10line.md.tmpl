@@ -8,6 +8,11 @@
 
 ## 2. Interface / Data Contract
 - **Inputs / Outputs / Seams:** <types, CLI flags, API payloads, or files forming the public boundary>
+- **Precedence & Failure Semantics:** <which config/flag wins on conflict; exact exit code, error type, and non-mutation guarantee on invalid input>
+- **Concrete Examples (3 cases):**
+  - Happy path: `<input/invocation>` -> `<expected output/side effect>`
+  - Edge / non-default topology: `<boundary input, subdir cwd, symlink, or empty state>` -> `<expected result>`
+  - Failure path: `<invalid input or partial failure>` -> `<exact error & rollback/no-op behavior>`
 
 ## 3. Invariants (Must Not Break)
 - <invariant 1 — enforce security/isolation properties at the final sink (write/exec/push), not only early checks>
@@ -16,4 +21,7 @@
 ## 4. Executable Definition of Done
 - [ ] `<single deterministic check command — e.g., make check>`
 - [ ] `<focused test covering public seam + at least one non-default topology (subdir/symlink/diverged branch/alt stack)>`
+- [ ] Spec preflight audit (`critic-review.py --audit-spec <spec-path>`) returns `PASS` before unattended execution
 - [ ] Cross-model critic pass (`make critic`) returns `PASS` with zero unresolved blockers
+
+**Open Questions:** None (replace any `TBD`/`???` before implementation; if mid-flight requirements change, stop, confirm, and update this spec)

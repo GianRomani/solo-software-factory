@@ -746,6 +746,193 @@ print("VERDICT: PASS\\n\\n## Blockers\\nNone.")
             with self.assertRaises(ProcessLookupError):
                 os.kill(gc_pid, 0)
 
+    def test_lint_spec_and_audit_spec_cli(self) -> None:
+        valid_spec = (
+            "# Spec: Widget Export\n\n"
+            "## 1. Goal & Non-Goals\n"
+            "- **Goal:** Export widgets as JSON.\n"
+            "- **Non-Goals:** No CSV export.\n\n"
+            "## 2. Interface / Data Contract\n"
+            "- CLI: `export --format json`\n"
+            "- Prose mentioning `TBD` inside backticks is allowed.\n\n"
+            "## 3. Invariants\n"
+            "- Reject path traversal at final file write sink.\n\n"
+            "## 4. Executable Definition of Done\n"
+            "- [ ] `make check && make test`\n\n"
+            "**Open Questions:** None\n"
+        )
+        ok_lint = critic_review.lint_spec(valid_spec)
+        self.assertTrue(ok_lint["passed"], ok_lint)
+        self.assertEqual(ok_lint["dod_commands_found"], 1)
+
+        empty_lint = critic_review.lint_spec("   \n")
+        self.assertFalse(empty_lint["passed"])
+
+        bad_spec = (
+            "# Spec: Incomplete\n\n"
+            "## 1. Goal\n"
+            "- **Goal:** Do something TBD.\n\n"
+            "## 4. Definition of Done\n"
+            "- [ ] Works properly\n\n"
+            "**Open Questions:** Should we retry on 500?\n"
+        )
+        bad_lint = critic_review.lint_spec(bad_spec)
+        self.assertFalse(bad_lint["passed"])
+        joined = "\n".join(bad_lint["issues"])
+        self.assertIn("TBD", joined)
+        self.assertIn("Open Questions", joined)
+        self.assertIn("Non-Goals", joined)
+        self.assertIn("runnable command", joined)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subdir = root / "nested" / "not-a-git-repo"
+            subdir.mkdir(parents=True)
+            valid_path = root / "valid.md"
+            bad_path = root / "bad.md"
+            valid_path.write_text(valid_spec, encoding="utf-8")
+            bad_path.write_text(bad_spec, encoding="utf-8")
+
+            stub_bin = root / "stub-bin"
+            stub_bin.mkdir()
+            invoked_marker = root / "invoked.txt"
+            claude_stub = stub_bin / "claude"
+            claude_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "prompt = sys.stdin.read()\n"
+                f"Path({str(invoked_marker)!r}).write_text(prompt, encoding='utf-8')\n"
+                "print('VERDICT: BLOCK\\n\\n## Blocking Questions (Must Answer Before Coding)\\n- Specify exit code on invalid JSON.')\n",
+                encoding="utf-8",
+            )
+            claude_stub.chmod(0o755)
+            minimal_env = {"PATH": str(stub_bin), "HOME": str(root)}
+
+            # Missing spec file -> exit 1
+            missing = subprocess.run(
+                [
+                    sys.executable,
+                    str(CRITIC_SCRIPT),
+                    "--audit-spec",
+                    str(root / "missing.md"),
+                ],
+                cwd=str(subdir),
+                capture_output=True,
+                text=True,
+                env=minimal_env,
+                check=False,
+            )
+            self.assertEqual(missing.returncode, 1)
+
+            # Failing lint blocks without invoking model
+            blocked_lint = subprocess.run(
+                [
+                    sys.executable,
+                    str(CRITIC_SCRIPT),
+                    "--audit-spec",
+                    str(bad_path),
+                    "--backend",
+                    "claude",
+                ],
+                cwd=str(subdir),
+                capture_output=True,
+                text=True,
+                env=minimal_env,
+                check=False,
+            )
+            self.assertEqual(blocked_lint.returncode, 2)
+            self.assertIn("VERDICT: BLOCK", blocked_lint.stdout)
+            self.assertFalse(invoked_marker.exists())
+
+            # --dry-run returns 0 on valid spec, 2 on invalid spec (from non-git subdir)
+            dry_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(CRITIC_SCRIPT),
+                    "--audit-spec",
+                    str(valid_path),
+                    "--dry-run",
+                ],
+                cwd=str(subdir),
+                capture_output=True,
+                text=True,
+                env=minimal_env,
+                check=False,
+            )
+            self.assertEqual(dry_ok.returncode, 0, dry_ok.stderr)
+            dry_data = json.loads(dry_ok.stdout)
+            self.assertEqual(dry_data["mode"], "audit-spec")
+            self.assertTrue(dry_data["lint"]["passed"])
+
+            dry_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(CRITIC_SCRIPT),
+                    "--audit-spec",
+                    str(bad_path),
+                    "--dry-run",
+                ],
+                cwd=str(subdir),
+                capture_output=True,
+                text=True,
+                env=minimal_env,
+                check=False,
+            )
+            self.assertEqual(dry_bad.returncode, 2)
+
+            # Blind-implementer model BLOCK -> exit 2
+            model_block = subprocess.run(
+                [
+                    sys.executable,
+                    str(CRITIC_SCRIPT),
+                    "--audit-spec",
+                    str(valid_path),
+                    "--backend",
+                    "claude",
+                ],
+                cwd=str(subdir),
+                capture_output=True,
+                text=True,
+                env=minimal_env,
+                check=False,
+            )
+            self.assertEqual(model_block.returncode, 2)
+            self.assertIn(
+                "Blind Implementer", invoked_marker.read_text(encoding="utf-8")
+            )
+
+            # Blind-implementer model PASS + --out -> exit 0
+            claude_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import sys; sys.stdin.read()\n"
+                "print('VERDICT: PASS\\n\\n## Blocking Questions (Must Answer Before Coding)\\nNone.')\n",
+                encoding="utf-8",
+            )
+            out_file = root / "reports" / "spec-audit.md"
+            model_pass = subprocess.run(
+                [
+                    sys.executable,
+                    str(CRITIC_SCRIPT),
+                    "--audit-spec",
+                    str(valid_path),
+                    "--backend",
+                    "claude",
+                    "--out",
+                    str(out_file),
+                ],
+                cwd=str(subdir),
+                capture_output=True,
+                text=True,
+                env=minimal_env,
+                check=False,
+            )
+            self.assertEqual(model_pass.returncode, 0, model_pass.stderr)
+            self.assertTrue(out_file.is_file())
+            self.assertIn(
+                "critic-mode: audit-spec", out_file.read_text(encoding="utf-8")
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

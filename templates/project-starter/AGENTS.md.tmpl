@@ -15,9 +15,10 @@ __ARCHITECTURE_SECTION__
 ## Invariants (Do Not Break)
 1. Never weaken type checks, lint rules, or test assertions just to make CI green.
 2. Never commit secrets, `.env*`, or `.notes/`.
-3. Before touching >3 files, write a 10-line spec covering goal, non-goals, invariants, and executable DoD checks.
-4. Keep diffs focused on one task; prefer isolated `git worktree`s for parallel or risky edits.
-5. Run `make check && make test` before reporting completion; cite exact command results.
+3. **Spec Readiness Gate:** Before editing code on any non-trivial change (>3 files, new behavior, or public seam), stop and present: (a) a 10-line spec (goal, non-goals, contract + concrete examples, invariants, executable DoD), (b) every assumption you would have to make, and (c) up to 3–5 questions to resolve them. Wait for confirmation before editing files unless the user explicitly marks the task as a `spike` (throwaway discovery whose output is the spec).
+4. **Stop on Drift:** If mid-implementation you hit an uncovered edge case or requirement conflict, pause and ask rather than guessing, then update the spec so `make critic` validates against the updated truth.
+5. Keep diffs focused on one task; prefer isolated `git worktree`s for parallel or risky edits.
+6. Run `make check && make test` before reporting completion; cite exact command results.
 
 ## Branch Flow
 - `git checkout -b <branch>` -> incremental commits -> `make check && make test` -> `make critic` -> `gh pr create`.
