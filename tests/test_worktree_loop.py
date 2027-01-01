@@ -1388,6 +1388,119 @@ time.sleep(30)
         self.assertEqual(int_data["stop_reason"], "sigint")
         self.assertFalse(Path(int_data["worktree_path"]).exists())
 
+    def test_prompt_file_spec_preflight_blocks_before_worktree_and_allows_skip(
+        self,
+    ) -> None:
+        bad_spec = self.root / "bad-spec.md"
+        bad_spec.write_text(
+            "# Spec\n\n## 1. Goal\n- Do TBD things.\n", encoding="utf-8"
+        )
+
+        good_spec = self.root / "good-spec.md"
+        good_spec.write_text(
+            "# Spec: Add Helper\n\n"
+            "## 1. Goal & Non-Goals\n"
+            "- **Goal:** Add a helper module.\n"
+            "- **Non-Goals:** No CLI changes.\n\n"
+            "## 2. Interface / Data Contract\n"
+            "- `helper.py` exports `answer() -> int` returning `42`.\n\n"
+            "## 3. Invariants\n"
+            "- Pure function; no disk I/O.\n\n"
+            "## 4. Executable Definition of Done\n"
+            "- [ ] `python3 -c 'import helper; assert helper.answer() == 42'`\n\n"
+            "**Open Questions:** None\n",
+            encoding="utf-8",
+        )
+
+        # 1. Invalid spec blocks even in --dry-run and creates no branch/worktree
+        rc_bad_dry, receipt_bad_dry, _ = self.run_loop(
+            [
+                "--prompt-file",
+                str(bad_spec),
+                "--branch",
+                "chore/should-not-exist",
+                "--dry-run",
+            ]
+        )
+        self.assertEqual(rc_bad_dry, 2)
+        self.assertEqual(receipt_bad_dry["spec_audit_status"], "blocked")
+        self.assertEqual(receipt_bad_dry["stop_reason"], "spec_audit_blocked")
+        self.assertIsNone(receipt_bad_dry["worktree_path"])
+        branches = self.git("branch", "--list", "chore/should-not-exist").strip()
+        self.assertEqual(branches, "")
+
+        # 2. Valid spec passes lint in --dry-run
+        rc_good_dry, receipt_good_dry, _ = self.run_loop(
+            ["--prompt-file", str(good_spec), "--dry-run"]
+        )
+        self.assertEqual(rc_good_dry, 0)
+        self.assertEqual(receipt_good_dry["spec_audit_status"], "passed")
+
+        # 3. Live run: Blind Implementer BLOCK stops BEFORE worktree creation or builder run
+        builder_ran = self.root / "builder-ran.txt"
+        builder = write_exec_script(
+            self.root / "spec_builder.py",
+            f"""
+import sys
+from pathlib import Path
+_ = sys.stdin.read()
+Path({str(builder_ran)!r}).write_text("ran", encoding="utf-8")
+Path("helper.py").write_text("def answer():\\n    return 42\\n", encoding="utf-8")
+""",
+        )
+        stub_bin = self.root / "spec-critic-stub"
+        stub_bin.mkdir()
+        write_exec_script(
+            stub_bin / "claude",
+            "import sys; sys.stdin.read(); print('VERDICT: BLOCK\\n- Ambiguous return type.')\n",
+        )
+        stub_env = {
+            **os.environ,
+            "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        }
+        rc_model_block, receipt_model_block, _ = self.run_loop(
+            [
+                "--prompt-file",
+                str(good_spec),
+                "--branch",
+                "chore/blocked-before-wt",
+                "--agent",
+                "custom",
+                "--agent-cmd",
+                str(builder),
+                "--check-cmd",
+                "true",
+            ],
+            env=stub_env,
+        )
+        self.assertEqual(rc_model_block, 2)
+        self.assertEqual(receipt_model_block["stop_reason"], "spec_audit_blocked")
+        self.assertIsNone(receipt_model_block["worktree_path"])
+        self.assertFalse(builder_ran.exists())
+        self.assertEqual(
+            self.git("branch", "--list", "chore/blocked-before-wt").strip(), ""
+        )
+
+        # 4. --skip-spec-check bypasses preflight gate even for a rough spec
+        rc_skip, receipt_skip, _ = self.run_loop(
+            [
+                "--prompt-file",
+                str(bad_spec),
+                "--skip-spec-check",
+                "--skip-critic",
+                "--agent",
+                "custom",
+                "--agent-cmd",
+                str(builder),
+                "--check-cmd",
+                "true",
+            ],
+            env=stub_env,
+        )
+        self.assertEqual(rc_skip, 0)
+        self.assertEqual(receipt_skip["spec_audit_status"], "skipped")
+        self.assertTrue(builder_ran.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -573,6 +573,46 @@ def is_agy_headless_denial(stdout: str, stderr: str) -> bool:
     )
 
 
+def run_spec_preflight_gate(
+    prompt_file: Path,
+    repo: Path,
+    avoid_vendor: str | None,
+    timeout: float,
+    critic_model: str | None = None,
+    lint_only: bool = False,
+) -> tuple[str, str]:
+    """Run deterministic lint + optional read-only Blind Implementer audit before worktree creation."""
+    critic_env = {**os.environ, "PATH": augmented_path()}
+    if critic_model == "":
+        critic_env.pop("CRITIC_MODEL", None)
+    argv = [
+        sys.executable,
+        str(DEFAULT_CRITIC_SCRIPT),
+        "--audit-spec",
+        str(prompt_file.resolve()),
+        "--timeout",
+        str(max(1, int(timeout))),
+    ]
+    if lint_only:
+        argv.append("--dry-run")
+    else:
+        if avoid_vendor:
+            argv.extend(["--avoid-vendor", avoid_vendor])
+        if critic_model:
+            argv.extend(["--model", critic_model])
+    try:
+        res = run_cmd(argv, cwd=repo, timeout=max(1, int(timeout)), env=critic_env)
+    except subprocess.TimeoutExpired:
+        return "timeout", f"Spec preflight audit timed out after {int(timeout)}s"
+
+    combined = "\n".join(part for part in (res.stdout, res.stderr) if part.strip())
+    if res.returncode == 0:
+        return "passed", combined
+    if res.returncode == 2:
+        return "blocked", combined
+    return "error", f"Spec preflight error (exit {res.returncode}): {combined}"
+
+
 def run_critic_gate(
     critic_cmd: str | None,
     worktree: Path,
@@ -888,6 +928,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip critic gate (forbidden with --open-pr)",
     )
     parser.add_argument(
+        "--skip-spec-check",
+        action="store_true",
+        help="Skip pre-worktree spec lint & blind-implementer audit for --prompt-file",
+    )
+    parser.add_argument(
         "--avoid-vendor",
         default=None,
         choices=["", "gemini", "anthropic", "openai"],
@@ -1022,6 +1067,9 @@ def main(argv: list[str] | None = None) -> int:
         "agent": agent_name,
         "avoid_vendor": avoid_vendor or None,
         "check_cmd": check_cmd,
+        "spec_audit_status": (
+            "pending" if (args.prompt_file and not args.skip_spec_check) else "skipped"
+        ),
         "critic_status": "skipped" if args.skip_critic else "pending",
         "limits": {
             "max_iterations": args.max_iterations,
@@ -1038,6 +1086,32 @@ def main(argv: list[str] | None = None) -> int:
         "pr_url": None,
         "cleanup_warnings": [],
     }
+
+    if args.prompt_file and not args.skip_spec_check:
+        lint_only = bool(args.dry_run or args.skip_critic)
+        spec_status, spec_output = run_spec_preflight_gate(
+            Path(args.prompt_file),
+            repo,
+            avoid_vendor or None,
+            min(args.max_turn_seconds, args.max_wall_seconds),
+            critic_model=args.critic_model,
+            lint_only=lint_only,
+        )
+        receipt["spec_audit_status"] = spec_status
+        if spec_status == "blocked":
+            receipt["status"] = "blocked"
+            receipt["stop_reason"] = "spec_audit_blocked"
+            receipt["spec_audit_output"] = spec_output[:MAX_FEEDBACK_CHARS]
+            print(spec_output, file=sys.stderr)
+            write_receipt(receipt, args.receipt)
+            return 2
+        if spec_status != "passed":
+            receipt["status"] = "error"
+            receipt["stop_reason"] = f"spec_audit_{spec_status}"
+            receipt["spec_audit_output"] = spec_output[:MAX_FEEDBACK_CHARS]
+            print(spec_output, file=sys.stderr)
+            write_receipt(receipt, args.receipt)
+            return 1
 
     if args.dry_run:
         receipt["prompt_chars"] = len(base_prompt)
