@@ -1,11 +1,12 @@
 # Factory Agent Skills Library
 
-8 harness-agnostic skills following the minimal `SKILL.md` standard (`name` and `description` YAML frontmatter only). Works with Claude Code, Antigravity, Codex, or any assistant reading `~/.agents/skills`, `~/.claude/skills`, or `~/.gemini/config/skills`.
+9 harness-agnostic skills following the minimal `SKILL.md` standard (`name` and `description` YAML frontmatter only). Works with Claude Code, Antigravity, Codex, or any assistant reading `~/.agents/skills`, `~/.claude/skills`, or `~/.gemini/config/skills`.
 
 ## Catalog
 
 | Skill | Stage | Purpose |
 | --- | --- | --- |
+| [`design-gates/`](design-gates/SKILL.md) | Repo bootstrap | Design 3–5 project-specific gates (deterministic `make check` scripts, `.agents/risk-rules.json`, `.agents/critic-rubric.md`) from repo invariants and developer requirements. |
 | [`to-spec/`](to-spec/SKILL.md) | Upstream intent | Freeze decisions into a concise 10-line spec before touching >3 files. |
 | [`to-tickets/`](to-tickets/SKILL.md) | Planning | Slice a spec or ADR into vertical, single-session issues with runnable acceptance checks. |
 | [`tdd/`](tdd/SKILL.md) | Implementation | Strict red-green-refactor inner loop at public seams. |

@@ -9,7 +9,7 @@ AI coding agents and CLI harnesses evolve rapidly. Heavy orchestration framework
 ## Decision
 1. Implement all core factory CLIs (`setup-project.py`, `critic-review.py`, `worktree-loop.py`) using **Python 3.9+ stdlib only** (zero third-party runtime packages) alongside minimal POSIX/Bash wrappers (`install.sh`, `sync-skills.sh`, `agentshield-check.sh`).
 2. Rely on standard primitives (`git worktree`, `Makefile`, GitHub Actions, local CLI coding agents) instead of building a bespoke orchestration server or custom HTTP REST clients per LLM vendor.
-3. Keep the bundled skills library strictly limited to the **8 skills directly used in the factory loop** (Negative Space Architecture — exclude general-purpose or team/enterprise workflows).
+3. Keep the bundled skills library strictly limited to the **9 skills directly used in the factory loop** (Negative Space Architecture — exclude general-purpose or team/enterprise workflows; see ADR-0004 for `design-gates`).
 
 ## Consequences
 - **Positive:** Zero `pip`/`npm` install step for the factory itself; any script can be read end-to-end by one developer in minutes and deleted when native harness features supersede it.

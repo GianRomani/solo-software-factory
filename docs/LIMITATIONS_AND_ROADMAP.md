@@ -7,8 +7,8 @@ Currently, `classify_pr_risk()` inspects **file paths**, **file count**, and **c
 
 - **Limitation — Path-only, not diff-content-aware:** Adding a dangerous sink (`subprocess.run(..., shell=True)`, `eval(`, `DROP TABLE`, `pickle.loads`) inside an ordinary helper file like `src/utils.py` (<150 lines) classifies as `MEDIUM` instead of `HIGH`.
   - *Future idea:* Scan added `+` diff lines against a small sink regex table to auto-promote to `HIGH`.
-- **Limitation — Global path rules only:** Every project has repo-specific "crown-jewel" modules (e.g., `scoring.py`, `billing.py`) that generic regexes do not recognize.
-  - *Future idea:* Support an optional repo-local `.agents/risk-rules.json` file that extends the built-in high-risk globs.
+- **Limitation — Global path rules by default:** Generic built-in regexes do not know repo-specific "crown-jewel" modules (e.g., `scoring.py`, `billing.py`) or semantic domain rules unless configured.
+  - *Mitigation included today:* Repos can opt in to `.agents/risk-rules.json` (extra `HIGH`-risk path regexes) and `.agents/critic-rubric.md` (supplemental semantic checklist), both loaded strictly from the trusted base ref and protected under `.agents/`, and bootstrapped interactively via `skills/design-gates/`.
 - **Limitation — Local-only visibility:** The risk tier currently prints locally when running `critic-review.py --classify-only` or `make critic`.
   - *Future idea:* Add a zero-cost GitHub Actions step that writes a compact `LOW` / `MEDIUM` / `HIGH` risk card into `$GITHUB_STEP_SUMMARY` on every PR.
 
@@ -24,3 +24,7 @@ Currently, `classify_pr_risk()` inspects **file paths**, **file count**, and **c
 ## 4. Optional Issue-Tracker Integrations & Solo vs. Team Scale
 - **Issue trackers (Future improvement):** Core templates stay tracker-agnostic (GitHub Issues works out of the box). Optional opt-in integrations for **Linear**, **Jira**, or **GitHub Projects** (e.g., Dependabot-to-issue sync and PR auto-linking) are planned as clean add-on modules rather than hardcoded defaults.
 - **Solo vs. Team Scale:** This repository intentionally omits enterprise/multi-team machinery (merge queues, org-wide CODEOWNERS matrices, Digital Twin Universes, centralized OTel/Langfuse spend governance). If team-scale presets are added later, they will stay opt-in so the solo default remains easy to understand and delete.
+
+## 5. Reactive Gate-Creation Loop (Future Idea)
+- **Bootstrap vs. Reactive gate evolution:** Today, `skills/design-gates/` bootstraps project-specific gates interactively (deterministic `make check` scripts, `.agents/risk-rules.json`, `.agents/critic-rubric.md`) and `skills/retro/` captures manual post-session takeaways.
+  - *Future idea:* Add a bounded **Reactive gate-creation loop** (e.g., a fleet chore or structured `retro` workflow) that ingests recurring PR review comments or critic `BLOCK` receipts, automatically drafts a candidate deterministic regression gate (with pass/fail fixtures) or `.agents/critic-rubric.md` bullet, and opens a human-reviewed Draft PR to harden the repo over time.

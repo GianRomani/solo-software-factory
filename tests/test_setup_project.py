@@ -31,6 +31,7 @@ AGENTSHIELD_SCRIPT = REPO_ROOT / "bin" / "agentshield-check.sh"
 EXPECTED_SKILLS = {
     "catch-up",
     "cross-model-critic",
+    "design-gates",
     "quiz-me-before-merge",
     "retro",
     "tdd",

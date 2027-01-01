@@ -11,5 +11,6 @@ Durable architectural decisions for `solo-software-factory` live here in Git so 
 | [0001](0001-thin-stdlib-build-to-delete.md) | Thin Stdlib Scripts Over Custom Orchestration (Build to Delete) | Accepted |
 | [0002](0002-three-layer-verification-and-holdouts.md) | Three-Layer Verification, Risk-Proportional Review & Holdout E2E | Accepted |
 | [0003](0003-portable-skills-and-supply-chain-baseline.md) | Harness-Agnostic Skills & Supply-Chain Security Baseline | Accepted |
+| [0004](0004-repo-local-gates-and-bootstrap.md) | Repo-Local Project Gates & Trust Boundary | Accepted |
 
 Copy [`_template.md`](_template.md) to add a new ADR.

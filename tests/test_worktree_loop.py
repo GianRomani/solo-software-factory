@@ -1043,6 +1043,8 @@ sys.exit(0)
             "biome.json",
             "biome.jsonc",
             "AGENTS.MD",
+            ".agents/risk-rules.json",
+            ".agents/critic-rubric.md",
         ):
             self.assertTrue(
                 worktree_loop.is_protected_worktree_path(protected),

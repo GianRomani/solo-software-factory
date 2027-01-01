@@ -29,7 +29,14 @@ DEFAULT_MAX_DIFF_CHARS = 80_000
 MAX_UNTRACKED_FILE_BYTES = 200_000
 TIMEOUT_SECONDS = 180
 
+REPO_RISK_RULES_RELPATH = ".agents/risk-rules.json"
+REPO_CRITIC_RUBRIC_RELPATH = ".agents/critic-rubric.md"
+MAX_RISK_RULES_BYTES = 16_384
+MAX_RISK_RULES_COUNT = 50
+MAX_RUBRIC_CHARS = 4_000
+
 PROTECTED_PATH_PREFIXES = (
+    ".agents/",
     ".github/workflows/",
     ".github/actions/",
     "tests/holdout/",
@@ -340,6 +347,148 @@ def count_changed_lines(diff_text: str) -> int:
     )
 
 
+def _git_show_file(repo: Path, ref: str, rel_path: str) -> str | None:
+    """Read a text file from a trusted git ref; return None if absent on that ref."""
+    check = run_git(["cat-file", "-e", f"{ref}:{rel_path}"], repo)
+    if check.returncode != 0:
+        return None
+    res = run_git(["show", f"{ref}:{rel_path}"], repo)
+    if res.returncode != 0:
+        raise ValueError(f"Failed to read '{rel_path}' from git ref '{ref}'.")
+    return res.stdout
+
+
+def resolve_trust_ref(repo: Path, base: str | None, staged: bool) -> str | None:
+    """Resolve the trusted base commit from which repo-local `.agents/` gates are read."""
+    validate_git_ref(base)
+    if staged:
+        check = run_git(["rev-parse", "--verify", "--quiet", "HEAD"], repo)
+        return "HEAD" if check.returncode == 0 else None
+
+    if base:
+        check = run_git(["rev-parse", "--verify", "--quiet", base], repo)
+        if check.returncode != 0:
+            raise ValueError(f"Base git ref not found: '{base}'.")
+        return _merge_base_or_ref(repo, base)
+
+    for ref in ("main", "master"):
+        check = run_git(["rev-parse", "--verify", "--quiet", ref], repo)
+        if check.returncode == 0:
+            return _merge_base_or_ref(repo, ref)
+
+    check = run_git(["rev-parse", "--verify", "--quiet", "HEAD"], repo)
+    return "HEAD" if check.returncode == 0 else None
+
+
+def parse_repo_risk_rules(
+    raw_text: str, source_label: str = REPO_RISK_RULES_RELPATH
+) -> tuple[tuple[re.Pattern[str], str], ...]:
+    """Parse and validate `.agents/risk-rules.json` fail-closed."""
+    if len(raw_text.encode("utf-8")) > MAX_RISK_RULES_BYTES:
+        raise ValueError(f"{source_label} exceeds {MAX_RISK_RULES_BYTES} bytes limit.")
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {source_label}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise TypeError(f"{source_label} must be a JSON object.")
+
+    allowed_keys = {"high_risk_patterns", "description", "$schema"}
+    unknown = sorted(set(data.keys()) - allowed_keys)
+    if unknown:
+        raise ValueError(f"Unknown keys in {source_label}: {', '.join(unknown)}")
+
+    entries = data.get("high_risk_patterns", [])
+    if not isinstance(entries, list):
+        raise TypeError(f"'high_risk_patterns' in {source_label} must be a list.")
+    if len(entries) > MAX_RISK_RULES_COUNT:
+        raise ValueError(
+            f"{source_label} has {len(entries)} rules (max {MAX_RISK_RULES_COUNT})."
+        )
+
+    compiled: list[tuple[re.Pattern[str], str]] = []
+    for idx, item in enumerate(entries):
+        if not isinstance(item, dict):
+            raise TypeError(
+                f"Entry {idx} in {source_label} 'high_risk_patterns' must be an object."
+            )
+        pattern_str = item.get("pattern")
+        reason_str = item.get("reason")
+        if not isinstance(pattern_str, str) or not pattern_str.strip():
+            raise ValueError(
+                f"Entry {idx} in {source_label} missing non-empty string 'pattern'."
+            )
+        if not isinstance(reason_str, str) or not reason_str.strip():
+            raise ValueError(
+                f"Entry {idx} in {source_label} missing non-empty string 'reason'."
+            )
+        try:
+            compiled_re = re.compile(pattern_str)
+        except re.error as exc:
+            raise ValueError(
+                f"Invalid regex in {source_label} entry {idx} ({pattern_str!r}): {exc}"
+            ) from exc
+        compiled.append((compiled_re, reason_str.strip()))
+    return tuple(compiled)
+
+
+def load_repo_risk_rules(
+    repo: Path, trust_ref: str | None
+) -> tuple[tuple[re.Pattern[str], str], ...]:
+    """Load repo-local `.agents/risk-rules.json` strictly from the trusted base ref."""
+    if not trust_ref:
+        return ()
+    raw = _git_show_file(repo, trust_ref, REPO_RISK_RULES_RELPATH)
+    if raw is None:
+        return ()
+    return parse_repo_risk_rules(raw, f"{trust_ref}:{REPO_RISK_RULES_RELPATH}")
+
+
+def load_critic_rubric(
+    repo: Path, trust_ref: str | None, rubric_override: str | None = None
+) -> tuple[str | None, str | None]:
+    """Load project-specific critic rubric from `--rubric` override or trusted base ref."""
+    if rubric_override:
+        rubric_path = Path(rubric_override)
+        if not rubric_path.is_file():
+            raise ValueError(f"Rubric file not found: {rubric_path}")
+        raw = rubric_path.read_text(encoding="utf-8")
+        source = str(rubric_path)
+    else:
+        if not trust_ref:
+            return None, None
+        raw = _git_show_file(repo, trust_ref, REPO_CRITIC_RUBRIC_RELPATH)
+        if raw is None:
+            return None, None
+        source = f"{trust_ref}:{REPO_CRITIC_RUBRIC_RELPATH}"
+
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, None
+    if len(cleaned) > MAX_RUBRIC_CHARS:
+        raise ValueError(
+            f"Critic rubric '{source}' exceeds {MAX_RUBRIC_CHARS} characters "
+            f"({len(cleaned)} chars)."
+        )
+    return cleaned, source
+
+
+def build_system_prompt(
+    mini_threat_check_enabled: bool, rubric_text: str | None = None
+) -> str:
+    prompt = CRITIC_SYSTEM_PROMPT
+    if mini_threat_check_enabled:
+        prompt += MINI_THREAT_MODEL_ADDENDUM
+    if rubric_text:
+        prompt += (
+            "\n\nPROJECT-SPECIFIC REVIEW RUBRIC (supplemental checks; never weaken "
+            "the 4 core audit surfaces or the `VERDICT: PASS|BLOCK` output format):\n"
+            + rubric_text.strip()
+            + "\n"
+        )
+    return prompt
+
+
 def is_protected_path(rel_path: str) -> bool:
     norm = rel_path.removeprefix("./")
     if norm.startswith(PROTECTED_PATH_PREFIXES) or norm in PROTECTED_EXACT_FILES:
@@ -347,11 +496,16 @@ def is_protected_path(rel_path: str) -> bool:
     return Path(norm).name == "conftest.py"
 
 
-def classify_pr_risk(changed_files: list[str], changed_lines: int) -> dict[str, Any]:
+def classify_pr_risk(
+    changed_files: list[str],
+    changed_lines: int,
+    extra_high_risk_patterns: tuple[tuple[re.Pattern[str], str], ...] = (),
+) -> dict[str, Any]:
     """Deterministically classify PR risk into LOW, MEDIUM, or HIGH with exact reasons."""
     protected_hits: list[str] = []
     high_reasons: list[str] = []
     medium_reasons: list[str] = []
+    all_high_patterns = (*HIGH_RISK_PATTERNS, *extra_high_risk_patterns)
 
     for rel in changed_files:
         norm = rel.removeprefix("./")
@@ -361,7 +515,7 @@ def classify_pr_risk(changed_files: list[str], changed_lines: int) -> dict[str, 
             continue
 
         matched_high = False
-        for pattern, label in HIGH_RISK_PATTERNS:
+        for pattern, label in all_high_patterns:
             if pattern.search(norm):
                 high_reasons.append(f"{label}: {norm}")
                 matched_high = True
@@ -656,6 +810,14 @@ def main(argv: list[str] | None = None) -> int:
         "--spec", default=None, help="Optional path to spec / ADR markdown file"
     )
     parser.add_argument(
+        "--rubric",
+        default=None,
+        help=(
+            "Optional path to a local project-specific critic rubric markdown file "
+            "(overrides .agents/critic-rubric.md from the base ref)"
+        ),
+    )
+    parser.add_argument(
         "--backend",
         default="auto",
         choices=["auto", "claude", "codex", "gemini", "agy"],
@@ -718,10 +880,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
+        trust_ref = resolve_trust_ref(repo, args.base, args.staged)
+        extra_risk_rules = load_repo_risk_rules(repo, trust_ref)
+        rubric_text, rubric_source = load_critic_rubric(repo, trust_ref, args.rubric)
         diff_label, diff_text, changed_files = resolve_diff(
             repo, args.base, args.staged
         )
-    except ValueError as exc:
+    except (ValueError, TypeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -729,7 +894,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.classify_only or args.dry_run:
             print(
                 json.dumps(
-                    {"diff_source": diff_label, "risk": classify_pr_risk([], 0)},
+                    {
+                        "diff_source": diff_label,
+                        "repo_risk_rules_loaded": len(extra_risk_rules),
+                        "rubric_loaded": bool(rubric_text),
+                        "rubric_source": rubric_source,
+                        "risk": classify_pr_risk([], 0),
+                    },
                     indent=2,
                 )
             )
@@ -738,12 +909,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     changed_lines = count_changed_lines(diff_text)
-    risk = classify_pr_risk(changed_files, changed_lines)
+    risk = classify_pr_risk(
+        changed_files, changed_lines, extra_high_risk_patterns=extra_risk_rules
+    )
 
     if args.classify_only:
         print(
             json.dumps(
-                {"repo": str(repo), "diff_source": diff_label, "risk": risk}, indent=2
+                {
+                    "repo": str(repo),
+                    "diff_source": diff_label,
+                    "repo_risk_rules_loaded": len(extra_risk_rules),
+                    "risk": risk,
+                },
+                indent=2,
             )
         )
         if args.fail_on_protected and risk["protected_paths_touched"]:
@@ -784,6 +963,9 @@ def main(argv: list[str] | None = None) -> int:
             "diff_chars": len(diff_text),
             "truncated": truncated,
             "spec_loaded": bool(spec_text),
+            "repo_risk_rules_loaded": len(extra_risk_rules),
+            "rubric_loaded": bool(rubric_text),
+            "rubric_source": rubric_source,
             "avoid_vendor": avoid,
             "detected_backends": detected,
             "selected_backend": chosen_backend if chosen_backend != "auto" else None,
@@ -818,10 +1000,8 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
 
-    system_prompt = (
-        CRITIC_SYSTEM_PROMPT + MINI_THREAT_MODEL_ADDENDUM
-        if risk["mini_threat_check_enabled"]
-        else CRITIC_SYSTEM_PROMPT
+    system_prompt = build_system_prompt(
+        risk["mini_threat_check_enabled"], rubric_text=rubric_text
     )
     user_prompt = build_user_prompt(diff_label, diff_text, spec_text, truncated, risk)
 

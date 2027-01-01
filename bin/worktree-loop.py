@@ -43,6 +43,7 @@ MAX_UNTRACKED_HASH_BYTES = 1_000_000
 CHORE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 PROTECTED_WORKTREE_PREFIXES = (
+    ".agents/",
     ".github/workflows/",
     ".github/actions/",
     "tests/holdout/",

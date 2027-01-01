@@ -22,7 +22,7 @@ graph LR
 | **Golden-Path Project Starter** | Scaffolds new repos or safely retrofits existing ones (Python, TS/Web, Universal) with SHA-pinned CI, pre-commit, Dependabot cooldown, concise `AGENTS.md`, committed `docs/adr/` + `docs/ARCHITECTURE.md`, `Makefile`, optional AgentShield, and holdout E2E tests. | [`bin/setup-project.py`](bin/setup-project.py) & [`templates/project-starter/`](templates/project-starter/README.md) |
 | **PR Risk Classifier & Critic** | Classifies diffs (including untracked files and renames) into `LOW` / `MEDIUM` / `HIGH` risk, triggers a 4-point mini threat check on high-risk PRs, and runs an adversarial read-only review via an alternate CLI (`claude`, `codex`, `gemini`, `agy`). | [`bin/critic-review.py`](bin/critic-review.py) |
 | **Bounded Fleet Worktree Loop** | Runs recurring maintenance chores (`doc-sync`, `dep-bump-fix`, `dead-code-cleanup`, `regression-test`, `arch-drift-audit`) in an isolated worktree with hard iteration, time, diff-size, and protected-path circuit breakers. Draft PRs only. | [`bin/worktree-loop.py`](bin/worktree-loop.py) & [`templates/fleet-chores/`](templates/fleet-chores/README.md) |
-| **8 Factory Agent Skills** | Lean, harness-agnostic `SKILL.md` workflows directly used in the factory loop (`to-spec`, `to-tickets`, `tdd`, `cross-model-critic`, `quiz-me-before-merge`, `catch-up`, `retro`, `writing-for-agents`). | [`skills/`](skills/README.md) |
+| **9 Factory Agent Skills** | Lean, harness-agnostic `SKILL.md` workflows directly used in the factory loop (`design-gates`, `to-spec`, `to-tickets`, `tdd`, `cross-model-critic`, `quiz-me-before-merge`, `catch-up`, `retro`, `writing-for-agents`). | [`skills/`](skills/README.md) |
 
 ## 60-Second Quickstart
 
@@ -86,11 +86,11 @@ solo-software-factory/
 ├── templates/
 │   ├── project-starter/             # Python, TS/Web, Universal CI, holdouts, AGENTS.md
 │   └── fleet-chores/                # 5 bounded maintenance chore prompts
-├── skills/                          # 8 factory SKILL.md workflows
+├── skills/                          # 9 factory SKILL.md workflows
 ├── tests/                           # Unit, circuit-breaker, scaffold & integrity tests
 └── docs/
     ├── ARCHITECTURE.md              # Component map, trust boundaries & invariants
-    ├── adr/                         # Committed Architecture Decision Records (0001–0003)
+    ├── adr/                         # Committed Architecture Decision Records (0001–0004)
     └── LIMITATIONS_AND_ROADMAP.md   # Honest limitations & future ideas
 ```
 
